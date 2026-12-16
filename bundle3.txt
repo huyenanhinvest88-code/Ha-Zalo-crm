@@ -1,0 +1,324 @@
+@@@FILE profile.js
+// profile.js — "Phân tích khách" bản MIỄN PHÍ, chạy bằng quy tắc trên máy (không AI ngoài).
+// Từ khóa viết CÓ DẤU; tin gõ có dấu thì so có dấu (tránh nhầm "vậy"/"vay").
+import { db } from './db.js';
+import { forConv } from './suggest.js';
+import { STATUS, TEMP } from './customers.js';
+const strip = (s) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
+const hasMark = (s) => s !== strip(s);
+const hit = (t, words) => words.filter(w => (hasMark(t) ? t : strip(t)).includes(hasMark(t) ? w : strip(w))).length;
+const DISC = {
+  D: { name: 'D – Quyết đoán', kw: ['nhanh', 'chốt', 'giá cuối', 'thẳng', 'bao nhiêu', 'được không', 'ngay', 'luôn'], tip: 'Đi thẳng vào con số, đưa 1–2 lựa chọn rõ ràng, không vòng vo.' },
+  I: { name: 'I – Hướng ngoại', kw: ['haha', 'hihi', 'đẹp', 'thích', 'tuyệt', 'view', 'sống ảo', 'bạn bè', 'vui'], tip: 'Gửi ảnh, video, kể câu chuyện cộng đồng cư dân; giọng thân thiện.' },
+  S: { name: 'S – Ổn định', kw: ['gia đình', 'con', 'trường', 'an toàn', 'yên tĩnh', 'từ từ', 'suy nghĩ', 'vợ', 'chồng', 'bố mẹ'], tip: 'Kiên nhẫn, nhấn vào an toàn, tiện ích cho gia đình; không ép chốt.' },
+  C: { name: 'C – Cẩn trọng', kw: ['pháp lý', 'sổ', 'hợp đồng', 'chi tiết', 'tiến độ', 'lãi suất', 'so sánh', 'tính', 'phí', 'điều khoản'], tip: 'Gửi tài liệu, bảng tính, pháp lý rõ ràng; trả lời chính xác, có nguồn.' },
+};
+const SITUATION = [
+  ['Hỏi giá', ['giá', 'bao nhiêu', 'tỷ'], ['Dạ {x} đang quan tâm căn loại nào để em gửi bảng giá và chính sách mới nhất ạ?', 'Dạ em gửi {x} bảng giá kèm phương án thanh toán, {x} xem giúp em nhé.']],
+  ['Hỏi vay', ['vay', 'lãi suất', 'ngân hàng', 'trả góp'], ['Dạ {x} dự định vay khoảng bao nhiêu % để em tính dòng tiền trả hàng tháng cho {x} ạ?', 'Dạ em gửi {x} lãi suất ưu đãi và ví dụ dòng tiền trả nợ, {x} tham khảo nhé.']],
+  ['Hỏi pháp lý', ['pháp lý', 'sổ', 'hợp đồng'], ['Dạ em gửi {x} hồ sơ pháp lý dự án và mẫu hợp đồng để {x} xem trước ạ.']],
+  ['Muốn đi xem', ['xem nhà', 'đi xem', 'nhà mẫu', 'qua xem'], ['Dạ {x} sắp xếp được khung giờ nào để em đặt lịch xem nhà mẫu ạ?']],
+  ['Đang cân nhắc', ['suy nghĩ', 'để xem', 'bàn với', 'tính sau', 'chưa'], ['Dạ không sao ạ, {x} cần em chuẩn bị thêm thông tin gì để {x} dễ cân nhắc không ạ?']],
+  ['Chào hỏi', ['chào', 'alo', 'hi'], ['Dạ em chào {x}, {x} đang quan tâm khu vực hay dự án nào để em hỗ trợ ạ?']],
+];
+export function analyze(convId) {
+  const conv = db.prepare('SELECT * FROM conversations WHERE id=?').get(convId); if (!conv) throw new Error('Không thấy hội thoại.');
+  const msgs = db.prepare('SELECT text,is_self,ts FROM messages WHERE conv_id=? ORDER BY ts DESC LIMIT 200').all(convId);
+  const theirs = msgs.filter(m => !m.is_self).map(m => m.text.toLowerCase()), all = theirs.join(' \n ');
+  const s = forConv(convId), c = db.prepare('SELECT * FROM customers WHERE zalo_id=?').get(convId);
+  const x = s.gender === 'Nam' ? 'anh' : s.gender === 'Nữ' ? 'chị' : 'anh/chị';
+  const scores = Object.entries(DISC).map(([k, v]) => ({ k, ...v, n: hit(all, v.kw) })).sort((a, b) => b.n - a.n);
+  const disc = scores[0].n ? scores[0] : null;
+  const last = msgs.find(m => !m.is_self)?.text.toLowerCase() || '';
+  const sit = SITUATION.find(([, kw]) => hit(last, kw)) || ['Chưa rõ', [], ['Dạ em cảm ơn {x}, {x} cần em hỗ trợ thêm thông tin gì ạ?']];
+  const waiting = msgs[0] && !msgs[0].is_self;
+  return {
+    portrait: { name: c?.name || conv.name, gender: s.gender || 'Chưa rõ', phone: c?.phone || s.phone, budget: c?.budget || s.budget, area: c?.area || s.area,
+      project: c?.project || s.project, need: c?.need || s.need, status: c ? STATUS[c.status] : 'Chưa có trong Khách hàng',
+      temperature: TEMP[c?.temperature || s.temperature] || 'Chưa phân loại', messages: theirs.length },
+    disc: disc ? { type: disc.name, tip: disc.tip, note: `Dựa trên ${disc.n} từ khóa, chỉ để tham khảo.` } : { type: 'Chưa đủ dữ liệu', tip: 'Cần thêm tin nhắn của khách.', note: '' },
+    situation: { name: sit[0], waiting, last: msgs.find(m => !m.is_self)?.text || '' },
+    replies: sit[2].map(r => r.replaceAll('{x}', x).replace(/^Dạ (anh|chị)/, (m) => m)),
+  };
+}
+@@@FILE railway.json
+{"$schema":"https://railway.app/railway.schema.json","build":{"builder":"DOCKERFILE"},"deploy":{"healthcheckPath":"/healthz","restartPolicyType":"ON_FAILURE"}}
+@@@FILE report.js
+// report.js — Báo cáo: Tổng quan, Nhóm, Khách & Lead, Đo lường (tỉ lệ trả lời sau đợt gửi), Cảnh báo.
+import { db } from './db.js';
+import { STATUS, TEMP } from './customers.js';
+import { info as bInfo } from './broadcast.js';
+const TOPICS = { 'Hỏi giá': ['giá', 'bao nhiêu', 'tỷ', 'triệu'], 'Thuê': ['thuê'], 'Pháp lý': ['sổ', 'pháp lý', 'sổ hồng'], 'Vay': ['vay', 'lãi suất', 'ngân hàng'],
+  'Bàn giao': ['bàn giao', 'tiến độ'], 'Xem nhà': ['xem nhà', 'đi xem', 'nhà mẫu'] };
+export function build(days = 7) {
+  const since = Date.now() - days * 864e5, one = (sql, ...a) => db.prepare(sql).get(...a);
+  const texts = db.prepare('SELECT text FROM messages WHERE is_self=0 AND ts>=?').all(since).map(m => m.text.toLowerCase());
+  const topics = Object.entries(TOPICS).map(([k, w]) => ({ name: k, n: texts.filter(t => w.some(x => t.includes(x))).length }));
+  const prev = one('SELECT COUNT(*) n FROM messages WHERE is_self=0 AND ts>=? AND ts<?', since - days * 864e5, since).n;
+  const measure = db.prepare("SELECT * FROM broadcasts WHERE status IN ('xong','da-dung') ORDER BY id DESC LIMIT 10").all().map(b => {
+    const it = db.prepare("SELECT conv_id, sent_at FROM broadcast_items WHERE bid=? AND status='da-gui'").all(b.id);
+    const replied = it.filter(i => one('SELECT 1 x FROM messages WHERE conv_id=? AND is_self=0 AND ts>? AND ts<?', i.conv_id, i.sent_at, i.sent_at + 3 * 864e5)).length;
+    return { id: b.id, at: b.created_at, sent: it.length, replied, rate: it.length ? Math.round(replied * 100 / it.length) : 0 };
+  });
+  const warn = [];
+  const unanswered = db.prepare(`SELECT id,name,last_at FROM conversations c WHERE type=0 AND last_at < ? AND
+    (SELECT is_self FROM messages WHERE conv_id=c.id ORDER BY ts DESC LIMIT 1)=0 ORDER BY last_at DESC LIMIT 20`).all(Date.now() - 2 * 36e5);
+  if (unanswered.length) warn.push(`${unanswered.length} khách nhắn hơn 2 tiếng chưa được trả lời.`);
+  const bi = bInfo(); if (bi.sentToday >= 40) warn.push(`Hôm nay đã gửi ${bi.sentToday}/${bi.limit.perDay} tin có kiểm soát.`);
+  const fails = db.prepare("SELECT COUNT(*) n FROM broadcast_items WHERE status='loi'").get().n; if (fails) warn.push(`${fails} tin gửi lỗi trong các đợt trước.`);
+  return {
+    days,
+    overview: { inMsgs: texts.length, prevInMsgs: prev, outMsgs: one('SELECT COUNT(*) n FROM messages WHERE is_self=1 AND ts>=?', since).n,
+      people: one('SELECT COUNT(DISTINCT conv_id) n FROM messages m JOIN conversations c ON c.id=m.conv_id WHERE c.type=0 AND m.is_self=0 AND ts>=?', since).n,
+      groups: one('SELECT COUNT(DISTINCT conv_id) n FROM messages m JOIN conversations c ON c.id=m.conv_id WHERE c.type=1 AND ts>=?', since).n, topics },
+    groups: db.prepare('SELECT c.name, COUNT(*) n, COUNT(DISTINCT m.sender_id) people FROM messages m JOIN conversations c ON c.id=m.conv_id WHERE c.type=1 AND ts>=? GROUP BY c.id ORDER BY n DESC LIMIT 20').all(since),
+    leads: { byStatus: db.prepare('SELECT status k, COUNT(*) n FROM customers WHERE not_customer=0 GROUP BY status').all().map(r => ({ name: STATUS[r.k] || r.k, n: r.n })),
+      byTemp: db.prepare('SELECT temperature k, COUNT(*) n FROM customers WHERE not_customer=0 GROUP BY temperature').all().map(r => ({ name: TEMP[r.k] || 'Chưa phân loại', n: r.n })),
+      bySource: db.prepare("SELECT COALESCE(source,'Chưa rõ') name, COUNT(*) n FROM customers WHERE not_customer=0 GROUP BY source").all(),
+      newCount: one("SELECT COUNT(*) n FROM customers WHERE created_at>=datetime(?, 'unixepoch', 'localtime')", Math.floor(since / 1000)).n },
+    measure, warn, unanswered,
+  };
+}
+@@@FILE server.js
+// server.js — Máy chủ Express + các API.
+import express from 'express';
+import os from 'node:os';
+import * as auth from './auth.js';
+import * as zalo from './zalo.js';
+import * as inbox from './inbox.js';
+import * as cus from './customers.js';
+import * as appt from './appointments.js';
+import * as bc from './broadcast.js';
+import * as fr from './friends.js';
+import * as news from './news.js';
+import * as report from './report.js';
+import * as sg from './suggest.js';
+import * as nt from './notify.js';
+import * as files from './files.js';
+import * as prof from './profile.js';
+import * as team from './team.js';
+import * as share from './share.js';
+import * as acc from './accounts.js';
+import { getSet, setSet } from './db.js';
+const app = express(), PORT = Number(process.env.PORT || 3000);
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '1mb' }));
+app.get('/healthz', (r, res) => res.send('ok'));
+app.post('/api/login', auth.login);
+app.use(auth.guard);
+// Bản phẳng (không thư mục con): chỉ phục vụ đúng các file giao diện, không lộ mã máy chủ hay dữ liệu
+import fsx from 'node:fs';
+const PUB = fsx.existsSync('public') ? 'public' : '.';
+const UI = ['index.html', 'login.html', 'phu.html', 'app.js', 'phu.js', 'style.css', 'manifest.json', 'icon.svg'];
+app.get('/', (r, res) => res.sendFile('index.html', { root: PUB }));
+app.get(UI.map(f => '/' + f), (r, res) => res.sendFile(r.path.slice(1), { root: PUB }));
+const h = (fn) => async (req, res) => { try { res.json((await fn(req, res)) ?? { ok: true }); } catch (e) { res.status(400).json({ error: e.message }); } };
+// Zalo + hộp thư
+app.get('/api/zalo', h(() => ({ status: zalo.state.status, qr: zalo.state.qr, me: zalo.state.me, error: zalo.state.error })));
+app.post('/api/zalo/qr', h(() => { zalo.startQR(); }));
+app.post('/api/zalo/logout', h(() => { zalo.logout(); }));
+app.get('/api/conversations', h(r => inbox.list({ unread: r.query.unread === '1', q: r.query.q })));
+app.get('/api/conversations/:id', h(r => inbox.read(r.params.id)));
+app.post('/api/conversations/:id/reply', h(r => inbox.reply(r.params.id, r.body.text, r.body.fileIds)));
+app.get('/api/conversations/:id/analyze', h(r => prof.analyze(r.params.id)));
+app.post('/api/upload', express.raw({ type: '*/*', limit: '26mb' }), h(r => files.save(decodeURIComponent(r.query.name || ''), r.body)));
+app.get('/api/conversations/:id/suggest', h(r => sg.forConv(r.params.id)));
+// Khách hàng
+app.get('/api/meta', h(() => ({ status: cus.STATUS, temp: cus.TEMP, source: cus.SOURCE, groups: Object.fromEntries(Object.entries(cus.GROUPS).map(([k, v]) => [k, v.name])), astatus: appt.ASTATUS })));
+app.get('/api/customers', h(r => cus.list(r.query)));
+app.post('/api/customers', h(r => ({ id: cus.create(r.body) })));
+app.put('/api/customers/:id', h(r => { cus.update(r.params.id, r.body); }));
+app.delete('/api/customers/:id', h(r => { cus.remove(r.params.id); }));
+app.post('/api/customers/bulk', h(r => { cus.bulk(r.body.ids || [], r.body.action, r.body.value); }));
+app.get('/api/customers.xlsx', (r, res) => cus.exportExcel(res, r.query).catch(e => res.status(500).end(e.message)));
+app.post('/api/customers/import', express.raw({ type: '*/*', limit: '10mb' }), h(r => cus.importExcel(r.body)));
+app.get('/api/personal-not-in-crm', h(() => inbox.list({}).filter(c => !c.type && !c.customer_id)));
+// Lịch hẹn + chăm sóc
+app.get('/api/appointments', h(r => appt.list(r.query)));
+app.post('/api/appointments', h(r => ({ id: appt.create(r.body) })));
+app.put('/api/appointments/:id', h(r => { appt.update(r.params.id, r.body); }));
+app.delete('/api/appointments/:id', h(r => { appt.remove(r.params.id); }));
+app.get('/api/care', h(() => appt.care()));
+app.get('/api/appt-settings', h(() => ({ tpl: appt.tpl(), on: getSet('appt_remind_on', true) })));
+app.post('/api/appt-settings', h(r => { appt.setTpl(r.body.tpl); setSet('appt_remind_on', !!r.body.on); }));
+// Chiến dịch (gửi có kiểm soát)
+app.get('/api/broadcasts', h(() => bc.info()));
+app.get('/api/broadcasts/:id', h(r => bc.items(r.params.id)));
+app.post('/api/broadcasts', h(r => bc.create(r.body)));
+app.post('/api/broadcasts/:id/stop', h(r => { bc.stop(r.params.id); }));
+app.post('/api/broadcast-pause', h(r => { bc.setPaused(r.body.paused); }));
+app.post('/api/templates', h(r => { bc.saveTpl(r.body); }));
+app.delete('/api/templates/:id', h(r => { bc.delTpl(r.params.id); }));
+// Lời mời kết bạn (người khác gửi tới)
+app.get('/api/friends', h(() => ({ list: fr.list(), cfg: fr.cfg(), status: fr.status() })));
+app.post('/api/friends/cfg', h(r => { fr.setCfg(r.body); }));
+app.post('/api/friends/:uid/accept', h(r => fr.accept(r.params.uid)));
+app.post('/api/friends/:uid/reject', h(r => fr.reject(r.params.uid)));
+app.post('/api/friends-accept-all', h(() => fr.acceptAll()));
+app.post('/api/friends-stop', h(() => { fr.stopAll(); }));
+// Báo cáo + bản tin
+app.get('/api/report', h(r => report.build(Number(r.query.days) || 7)));
+app.get('/api/bantin', h(async r => { const a = await news.all(r.query.force === '1'); return { ...a, cats: news.CAT_NAME }; }));
+app.get('/api/bantin/search', h(r => news.search(r.query.q)));
+app.get('/api/bantin/matches', h(() => news.matches()));
+// Ban điều hành + gửi bản tin cho bạn
+app.get('/api/team', h(() => team.board()));
+app.post('/api/team/temp', h(r => { team.applyTemp(r.body.id, r.body.temperature); }));
+app.get('/api/share/friends', h(async () => ({ list: await share.friends(), last: share.last() })));
+app.get('/api/share/compose', h(async () => ({ text: await share.compose() })));
+app.post('/api/share/send', h(r => share.send(r.body.friendId, r.body.text)));
+// Nick phụ: mã chính thấy mọi nick, mã nhân viên chỉ thấy nick của mình
+app.get('/api/whoami', h(r => ({ staff: r.staff })));
+const own = (r) => { if (r.staff && r.staff !== r.params.n) throw new Error('Không có quyền.'); return r.params.n; };
+const mainOnly = (r) => { if (r.staff) throw new Error('Chỉ mã chính mới làm được việc này.'); };
+app.get('/api/phu', h(r => r.staff ? acc.list(r.staff) : acc.list().map(x => ({ ...x, code: auth.staffCode(x.n) }))));
+app.post('/api/phu', h(r => { mainOnly(r); return { n: acc.add(r.body.label) }; }));
+app.put('/api/phu/:n', h(r => { mainOnly(r); acc.rename(r.params.n, r.body.label); }));
+app.delete('/api/phu/:n', h(r => { mainOnly(r); acc.remove(r.params.n); }));
+app.post('/api/phu/:n/code', h(r => { mainOnly(r); return { code: auth.staffCode(r.params.n, true) }; }));
+app.post('/api/phu/:n/qr', h(r => acc.startQR(own(r))));
+app.post('/api/phu/:n/logout', h(r => { acc.logout(own(r)); }));
+app.get('/api/phu/:n/convs', h(r => acc.convs(own(r), r.query.q || '')));
+app.get('/api/phu/:n/convs/:id', h(r => acc.read(own(r), r.params.id)));
+app.post('/api/phu/:n/convs/:id/reply', h(r => acc.reply(own(r), r.params.id, r.body.text)));
+// Cài đặt
+app.get('/api/settings', h(r => ({ notify: nt.cfg(), autosave: getSet('suggest_autosave', false), accessCode: r_local(), cloud: auth.CLOUD })));
+app.post('/api/settings', h(r => { if ('notify' in r.body) nt.setOn(r.body.notify); if ('autosave' in r.body) setSet('suggest_autosave', !!r.body.autosave); }));
+app.post('/api/notify-test', h(() => nt.push('Zalo CRM', 'Thông báo thử thành công.')));
+function r_local() { return auth.accessCode(); }
+
+inbox.hooks.push(sg.onMessage, (id, g, m) => { if (!m.isSelf) nt.newMessage(); });
+zalo.setOnReady((api) => { inbox.startListener(api); fr.listen(api); });
+setInterval(() => { appt.tick().catch(() => {}); bc.tick(); fr.tick(); }, 60000);
+setInterval(() => { try { files.cleanup(); } catch {} }, 6 * 36e5);
+setInterval(() => { try { cus.autoGroup(); } catch (e) { console.error(e.message); } }, 10 * 60000);
+app.listen(PORT, '0.0.0.0', () => {
+  const ips = Object.values(os.networkInterfaces()).flat().filter(i => i?.family === 'IPv4' && !i.internal).map(i => i.address);
+  console.log(`\n  Zalo CRM đang chạy:\n  - Trên máy này: http://localhost:${PORT}`);
+  ips.forEach(ip => console.log(`  - Điện thoại (cùng Wi-Fi): http://${ip}:${PORT}`));
+  console.log(`  - Mã truy cập cho điện thoại: ${auth.accessCode()}\n`);
+  if (process.env.ZALOCRM_NOZALO !== '1') { zalo.restore(); acc.restoreAll(); }
+});
+@@@FILE share.js
+// share.js — "Gửi bản tin + báo cáo cho bạn": chọn 1 BẠN BÈ Zalo (họ đã đồng ý), Soạn -> xem/sửa -> Gửi. Không tự hẹn giờ.
+// Báo cáo chỉ có số liệu, KHÔNG có tên/SĐT/nội dung khách.
+import { state } from './zalo.js';
+import { ThreadType } from 'zca-js';
+import { build } from './report.js';
+import { all, CAT_NAME } from './news.js';
+import { getSet, setSet } from './db.js';
+export async function friends() {
+  if (!state.api) throw new Error('Chưa đăng nhập Zalo.');
+  const l = await state.api.getAllFriends(500, 1);
+  return (l || []).map(u => ({ id: u.userId, name: u.displayName || u.zaloName })).sort((a, b) => a.name.localeCompare(b.name, 'vi'));
+}
+export async function compose() {
+  const r = build(7), o = r.overview, d = new Date().toLocaleDateString('vi-VN');
+  let news = []; try { news = (await all()).items; } catch {}
+  const pick = ['bds', 'laisuat', 'vang', 'ck', 'vimo'].map(k => news.find(n => n.cat === k)).filter(Boolean);
+  return [`BẢN TIN + BÁO CÁO ${d}`, '', 'Tin đáng chú ý:', ...(pick.length ? pick.map(n => `- [${CAT_NAME[n.cat]}] ${n.title} (${n.source}) ${n.link}`) : ['- Chưa tải được tin.']), '',
+    'Báo cáo 7 ngày (chỉ số liệu):', `- Tin khách nhắn: ${o.inMsgs} (tuần trước ${o.prevInMsgs})`, `- Số người nhắn riêng: ${o.people}`, `- Khách mới: ${r.leads.newCount}`,
+    `- Khách theo mức độ: ${r.leads.byTemp.map(x => `${x.name} ${x.n}`).join(', ') || 'chưa có'}`,
+    `- Chủ đề hỏi nhiều: ${[...o.topics].sort((a, b) => b.n - a.n).filter(t => t.n).slice(0, 3).map(t => `${t.name} ${t.n}`).join(', ') || 'chưa có'}`].join('\n');
+}
+export async function send(friendId, text) {
+  if (!state.api) throw new Error('Chưa đăng nhập Zalo.');
+  const f = (await friends()).find(x => x.id === friendId); if (!f) throw new Error('Chỉ gửi được cho người trong danh sách bạn bè.');
+  text = String(text || '').trim(); if (!text) throw new Error('Nội dung trống.');
+  await state.api.sendMessage(text, friendId, ThreadType.User); setSet('share_last', friendId);
+}
+export const last = () => getSet('share_last', '');
+@@@FILE style.css
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f3f5f8;color:#1d2430;font-size:15px}
+header{display:flex;align-items:center;gap:12px;background:#0b5cd5;color:#fff;padding:10px 14px;position:sticky;top:0;z-index:5}
+header b{font-size:17px}header .me{margin-left:auto;font-size:13px;opacity:.9}
+nav{display:flex;gap:4px}nav a{color:#fff;text-decoration:none;padding:6px 12px;border-radius:8px}nav a.on{background:rgba(255,255,255,.22)}
+main{padding:14px;max-width:1200px;margin:auto}.card{background:#fff;border-radius:12px;padding:14px;box-shadow:0 1px 3px #0001}
+button,.btn{background:#0b5cd5;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-size:14px;cursor:pointer;text-decoration:none;display:inline-block}
+button.ghost{background:#e8eef9;color:#0b5cd5}button.danger{background:#d93a3a}
+input,select,textarea{font:inherit;padding:8px 10px;border:1px solid #cfd6e0;border-radius:8px;width:100%;background:#fff}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row>input,.row>select{width:auto;flex:1;min-width:140px}
+.inbox{display:grid;grid-template-columns:330px 1fr;gap:12px;height:calc(100vh - 90px)}
+.convs{overflow:auto;padding:0}.conv{padding:10px 12px;border-bottom:1px solid #eef1f5;cursor:pointer}.conv:hover,.conv.on{background:#eef4ff}
+.conv .n{font-weight:600;display:flex;gap:6px}.conv .t{color:#667;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{background:#e03;color:#fff;border-radius:10px;padding:0 7px;font-size:12px;margin-left:auto}.tag{font-size:11px;background:#e8eef9;color:#0b5cd5;border-radius:6px;padding:1px 6px}
+.chat{display:flex;flex-direction:column;padding:0}.chat .top{padding:10px 14px;border-bottom:1px solid #eef1f5;display:flex;gap:8px;align-items:center}
+.msgs{flex:1;overflow:auto;padding:12px;background:#f7f9fc}.m{max-width:75%;margin:6px 0;padding:8px 11px;border-radius:12px;background:#fff;white-space:pre-wrap;word-wrap:break-word}
+.m.me{margin-left:auto;background:#d8e8ff}.m small{display:block;color:#889;font-size:11px;margin-top:3px}.m .s{font-size:12px;color:#0b5cd5;font-weight:600}
+.send{display:flex;gap:8px;padding:10px;border-top:1px solid #eef1f5}.send textarea{height:44px;resize:vertical}
+table{width:100%;border-collapse:collapse;background:#fff}th,td{padding:8px;border-bottom:1px solid #eef1f5;text-align:left;vertical-align:top;font-size:14px}th{background:#f7f9fc}
+.st{font-size:12px;padding:2px 8px;border-radius:10px;background:#eef1f5;white-space:nowrap}
+dialog{border:0;border-radius:14px;padding:18px;width:min(520px,94vw)}dialog label{display:block;margin:8px 0 3px;font-size:13px;color:#556}
+.qr{text-align:center;max-width:420px;margin:30px auto}.qr img{width:260px;height:260px;border:1px solid #ddd;border-radius:10px}
+.muted{color:#778}.err{color:#d93a3a}.back{display:none}
+@media(max-width:760px){.inbox{grid-template-columns:1fr;height:auto}.inbox.open .convs{display:none}.inbox:not(.open) .chat{display:none}
+ .chat{height:calc(100vh - 90px)}.back{display:inline-block}.hide-m{display:none}header .me{display:none}}
+nav{overflow-x:auto;flex:1}nav a{white-space:nowrap}.g2{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
+.tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}.tabs button{background:#e8eef9;color:#0b5cd5}.tabs button.on{background:#0b5cd5;color:#fff}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}.kpi{font-size:26px;font-weight:700}.mt{margin-top:12px}
+.hot{animation:blink 1.2s infinite;border-left:4px solid #e03}@keyframes blink{50%{border-left-color:transparent}}
+.warn{background:#fff4e5;border-left:4px solid #f59e0b;padding:8px 10px;border-radius:8px;margin:6px 0}.bar{height:8px;background:#0b5cd5;border-radius:4px}
+.news a{font-weight:600;color:#1d2430;text-decoration:none}.news p{margin:4px 0 12px;color:#556;font-size:14px}.pick{max-height:320px;overflow:auto;border:1px solid #eef1f5;border-radius:8px;padding:6px}
+@@@FILE suggest.js
+// suggest.js — Nhận diện khách từ tin nhắn bằng quy tắc/từ khóa TRÊN MÁY (không AI ngoài).
+import { db, getSet } from './db.js';
+import { GROUPS, create } from './customers.js';
+import { push } from './notify.js';
+const AREAS = ['đà nẵng', 'hạ long', 'hà nội', 'hồ chí minh', 'sài gòn', 'quảng ninh', 'hải phòng', 'long biên', 'gia lâm', 'văn giang', 'đông anh'];
+const HOT = ['chốt', 'đặt cọc', 'cọc', 'xem nhà', 'đi xem', 'ký', 'thanh toán', 'giữ chỗ', 'booking'], WARM = ['giá', 'bao nhiêu', 'chính sách', 'vay', 'pháp lý', 'bàn giao'];
+export function analyze(texts, name = '') {
+  const t = texts.join(' \n ').toLowerCase(), r = {};
+  const ph = t.match(/(?:\+?84|0)(?:[\s.]?\d){9}/); if (ph) r.phone = ph[0].replace(/\D/g, '').replace(/^84/, '0');
+  const b = t.match(/(\d+(?:[.,]\d+)?)\s*(?:-|đến|tới)?\s*(\d+(?:[.,]\d+)?)?\s*(tỷ|tỉ|ty|triệu|tr)\b/); if (b) r.budget = b[0];
+  r.area = AREAS.find(a => t.includes(a)) || null;
+  r.project = Object.values(GROUPS).find(g => g.kw.some(k => t.includes(k)))?.name || null;
+  const n = name.toLowerCase(); r.gender = /\b(anh|chú|bác trai|ông)\b/.test(n) ? 'Nam' : /\b(chị|cô|bà|em gái)\b/.test(n) || /thị /.test(n) ? 'Nữ' : null;
+  r.temperature = HOT.some(k => t.includes(k)) ? 'nong' : WARM.some(k => t.includes(k)) ? 'am' : 'lanh';
+  r.need = t.includes('thuê') ? 'Thuê' : t.includes('đầu tư') ? 'Đầu tư' : t.includes('mua') ? 'Mua' : null;
+  return r;
+}
+export function forConv(id) {
+  const conv = db.prepare('SELECT * FROM conversations WHERE id=?').get(id);
+  const texts = db.prepare('SELECT text FROM messages WHERE conv_id=? AND is_self=0 ORDER BY ts DESC LIMIT 100').all(id).map(m => m.text);
+  return { name: conv?.name || '', zalo_id: id, ...analyze(texts, conv?.name || '') };
+}
+// Hook khi có tin mới: nếu bật "tự lưu CRM" (mặc định tắt) và tin có dấu hiệu khách -> lưu
+export function onMessage(convId, isGroup, m) {
+  if (isGroup || m.isSelf) return;
+  const s = forConv(convId); const sign = s.phone || s.budget || s.project || s.temperature !== 'lanh';
+  if (!sign) return;
+  const ex = db.prepare('SELECT id, temperature FROM customers WHERE zalo_id=?').get(convId);
+  if (!ex && getSet('suggest_autosave', false)) { try { create({ ...s, status: 'moi', source: 'Zalo' }); push('Zalo CRM', 'Có 1 khách mới được tự lưu.'); } catch {} }
+  else if (!ex && s.temperature === 'nong') push('Zalo CRM', 'Có 1 người nhắn có dấu hiệu khách nóng.');
+}
+@@@FILE team.js
+// team.js — "Ban điều hành" chạy bằng QUY TẮC trên máy (không AI online).
+// Giám đốc (≤5 việc ưu tiên) + Chăm sóc (soạn sẵn tin) + Phân loại (gợi ý mức độ) + Thị trường (RSS khớp khách) + Báo cáo (7 ngày vs tuần trước).
+import { db } from './db.js';
+import { care } from './appointments.js';
+import { forConv } from './suggest.js';
+import { matches } from './news.js';
+import { build } from './report.js';
+import { TEMP } from './customers.js';
+export async function board() {
+  const cr = care(), rep = build(7);
+  const draft = (c) => `Dạ em chào ${c.name}, lâu rồi em chưa hỏi thăm. Dạo này ${c.name} còn quan tâm dự án không ạ? Có chính sách mới em gửi ${c.name} tham khảo nhé.`;
+  const caring = cr.due.slice(0, 15).map(c => ({ ...c, zalo_id: db.prepare('SELECT zalo_id FROM customers WHERE id=?').get(c.id)?.zalo_id, draft: draft(c) }));
+  const classify = db.prepare("SELECT id,name,zalo_id,temperature FROM customers WHERE zalo_id IS NOT NULL AND not_customer=0 AND status NOT IN ('chot','khong-nhu-cau')").all()
+    .map(c => ({ ...c, suggest: forConv(c.zalo_id).temperature })).filter(c => c.suggest !== (c.temperature || 'lanh') && c.temperature !== 'vip').slice(0, 20)
+    .map(c => ({ ...c, from: TEMP[c.temperature] || 'Chưa phân loại', to: TEMP[c.suggest] }));
+  let market = []; try { market = (await matches()).slice(0, 10); } catch {}
+  const pri = [];
+  const hotWait = rep.unanswered.filter(u => ['vip', 'nong'].includes(db.prepare('SELECT temperature FROM customers WHERE zalo_id=?').get(u.id)?.temperature));
+  if (hotWait.length) pri.push(`Trả lời ngay ${hotWait.length} khách VIP/nóng đang chờ: ${hotWait.slice(0, 3).map(u => u.name).join(', ')}.`);
+  const today = new Date().toISOString().slice(0, 10), todays = cr.upcoming.filter(a => a.at.startsWith(today));
+  if (todays.length) pri.push(`Hôm nay có ${todays.length} lịch hẹn: ${todays.map(a => a.at.slice(11) + ' ' + a.name).join(', ')}.`);
+  const vipDue = cr.due.filter(c => ['vip', 'nong'].includes(c.temperature)); if (vipDue.length) pri.push(`Gọi/nhắn chăm sóc ${vipDue.length} khách VIP/nóng đã quá hạn.`);
+  if (rep.unanswered.length > hotWait.length) pri.push(`${rep.unanswered.length - hotWait.length} người khác nhắn hơn 2 tiếng chưa được trả lời.`);
+  if (cr.noResult.length) pri.push(`Ghi kết quả cho ${cr.noResult.length} buổi gặp đã qua.`);
+  if (classify.length) pri.push(`Xem lại mức độ của ${classify.length} khách (phòng Phân loại có gợi ý).`);
+  const o = rep.overview, diff = o.prevInMsgs ? Math.round((o.inMsgs - o.prevInMsgs) * 100 / o.prevInMsgs) : null;
+  return { director: pri.slice(0, 5), caring, classify, market,
+    report: { inMsgs: o.inMsgs, prev: o.prevInMsgs, diff, newLeads: rep.leads.newCount, people: o.people, topTopic: [...o.topics].sort((a, b) => b.n - a.n)[0] } };
+}
+export const applyTemp = (id, t) => { if (!TEMP[t]) throw new Error('Mức độ không hợp lệ.'); db.prepare("UPDATE customers SET temperature=?, updated_at=datetime('now','localtime') WHERE id=?").run(t, id); };
