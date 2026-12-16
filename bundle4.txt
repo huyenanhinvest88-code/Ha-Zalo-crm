@@ -1,0 +1,42 @@
+@@@FILE zalo.js
+// zalo.js — Đăng nhập Zalo bằng QR, lưu/khôi phục phiên (data/zalo-session.json), đăng xuất.
+import fs from 'node:fs';
+import { Zalo, LoginQRCallbackEventType as E } from 'zca-js';
+const FILE = 'data/zalo-session.json';
+export const state = { status: 'offline', qr: null, me: null, api: null, error: null };
+let onReady = () => {};
+export const setOnReady = (fn) => { onReady = fn; };
+async function ready(api) {
+  state.api = api; state.status = 'online'; state.qr = null; state.error = null;
+  try { const id = api.getOwnId(); const info = await api.getUserInfo(id);
+    const p = info?.changed_profiles?.[id]; state.me = { id, name: p?.displayName || p?.zaloName || id };
+  } catch { state.me = { id: api.getOwnId(), name: '' }; }
+  onReady(api);
+}
+export async function restore() {
+  if (!fs.existsSync(FILE)) return false;
+  try { state.status = 'connecting';
+    const api = await new Zalo({ selfListen: true }).login(JSON.parse(fs.readFileSync(FILE, 'utf8')));
+    await ready(api); return true;
+  } catch (e) { state.status = 'offline'; state.error = 'Phiên cũ hết hạn, hãy quét QR lại.'; return false; }
+}
+export async function startQR() {
+  if (state.status === 'qr' || state.status === 'online') return;
+  state.status = 'qr'; state.qr = null; state.error = null;
+  let creds = null;
+  try {
+    const api = await new Zalo({ selfListen: true }).loginQR({ qrPath: 'data/qr.png' }, (ev) => {
+      if (ev.type === E.QRCodeGenerated) state.qr = 'data:image/png;base64,' + ev.data.image;
+      else if (ev.type === E.QRCodeScanned) state.status = 'scanned';
+      else if (ev.type === E.QRCodeExpired || ev.type === E.QRCodeDeclined) { state.status = 'offline'; state.qr = null; state.error = 'Mã QR hết hạn hoặc bị từ chối, bấm tạo lại.'; }
+      else if (ev.type === E.GotLoginInfo) creds = ev.data;
+    });
+    if (creds) fs.writeFileSync(FILE, JSON.stringify(creds));
+    await ready(api);
+  } catch (e) { state.status = 'offline'; state.qr = null; state.error = 'Đăng nhập lỗi: ' + e.message; }
+}
+export function logout() {
+  try { state.api?.listener?.stop(); } catch {}
+  state.api = null; state.me = null; state.status = 'offline';
+  if (fs.existsSync(FILE)) fs.unlinkSync(FILE);
+}
