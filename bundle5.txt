@@ -1,0 +1,200 @@
+@@@FILE app.js
+const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function api(u,o={}){const r=await fetch(u,{...o,headers:{'Content-Type':'application/json'},body:o.body&&JSON.stringify(o.body)});
+ if(r.status===401){location='/login.html';throw 0}const j=await r.json();if(!r.ok)throw new Error(j.error);return j}
+async function upload(fl,box){const ids=[];for(const f of fl){if(f.size>25*1024*1024){alert(f.name+' quá 25 MB');continue}
+ const r=await fetch('/api/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f});const j=await r.json();if(!r.ok){alert(j.error);continue}ids.push(j)}
+ return ids}
+function fileBox(el,list){const draw=()=>{el.innerHTML=list.map((f,i)=>`<span class="tag">${esc(f.name)} <a href="#" data-i="${i}">✕</a></span>`).join(' ');
+ el.querySelectorAll('a').forEach(a=>a.onclick=e=>{e.preventDefault();list.splice(+a.dataset.i,1);draw()})};draw();return draw}
+const fmt=ts=>ts?new Date(ts).toLocaleString('vi-VN',{hour:'2-digit',minute:'2-digit',day:'2-digit',month:'2-digit'}):'';
+let META={},STATUS={},zs={},timer,cur=null,onlyUnread=false,q='';
+function linkify(t){return esc(t).replace(/https?:\/\/[^\s<]+/g,u=>`<a href="${u}" target="_blank" rel="noopener">${u}</a>`)}
+async function route(){clearInterval(timer);const h=location.hash||'#chat';document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('on',a.getAttribute('href')===h));
+ zs=await api('/api/zalo');$('#me').textContent=zs.me?`Zalo: ${zs.me.name}`:'';
+ const P={'#khach':customers,'#lich':calendar,'#chien-dich':campaign,'#bao-cao':reportView,'#them':more};if(P[h])return P[h]();if(zs.status!=='online')return qrView();inboxView()}
+// ===== Đăng nhập QR =====
+function qrView(){const draw=()=>{$('#view').innerHTML=`<div class="card qr"><h2>Đăng nhập Zalo</h2>
+ ${zs.status==='connecting'?'<p>Đang kết nối lại phiên cũ...</p>':zs.qr?`<img src="${zs.qr}"><p>Mở Zalo trên điện thoại → Quét mã QR</p>`:zs.status==='scanned'?'<p>Đã quét, hãy bấm Đăng nhập trên điện thoại.</p>':zs.status==='qr'?'<p>Đang tạo mã QR...</p>':'<button id="go">Tạo mã QR</button>'}
+ <p class="err">${esc(zs.error||'')}</p><p class="muted">Lưu ý: app dùng thư viện không chính thức. Chỉ dùng để trả lời khách thủ công.</p></div>`;
+ const g=$('#go');if(g)g.onclick=async()=>{await api('/api/zalo/qr',{method:'POST'});zs.status='qr';draw()}};
+ draw();timer=setInterval(async()=>{zs=await api('/api/zalo');if(zs.status==='online')return route();draw()},2000)}
+// ===== Hộp thư =====
+function inboxView(){$('#view').innerHTML=`<div class="inbox" id="ib"><div class="card convs"><div style="padding:10px" class="row">
+ <input id="qs" placeholder="Tìm hội thoại" value="${esc(q)}"><label class="row" style="flex:0"><input type="checkbox" id="ur" ${onlyUnread?'checked':''} style="width:auto">Chưa đọc</label></div><div id="cl"></div>
+ <div style="padding:10px"><button class="ghost" id="lo">Đăng xuất Zalo</button></div></div><div class="card chat" id="ch"><p class="muted" style="padding:20px">Chọn một hội thoại.</p></div></div>`;
+ $('#qs').oninput=e=>{q=e.target.value;loadConvs()};$('#ur').onchange=e=>{onlyUnread=e.target.checked;loadConvs()};
+ $('#lo').onclick=async()=>{if(confirm('Đăng xuất nick Zalo khỏi app?')){await api('/api/zalo/logout',{method:'POST'});route()}};
+ loadConvs();if(cur)openConv(cur);timer=setInterval(()=>{loadConvs();if(cur)loadMsgs(true)},4000)}
+async function loadConvs(){const l=await api(`/api/conversations?unread=${onlyUnread?1:0}&q=${encodeURIComponent(q)}`);const el=$('#cl');if(!el)return;
+ el.innerHTML=l.length?l.map(c=>`<div class="conv ${c.id===cur?'on':''} ${c.temp==='vip'||c.temp==='nong'?'hot':''}" data-id="${c.id}"><div class="n">${esc(c.name||'(chưa rõ tên)')}${c.type?'<span class="tag">Nhóm</span>':''}${c.customer_id?'<span class="tag">Khách</span>':''}${c.unread?`<span class="badge">${c.unread}</span>`:''}</div>
+ <div class="t">${esc(c.last_text)}</div><div class="t">${fmt(c.last_at)}</div></div>`).join(''):'<p class="muted" style="padding:12px">Chưa có tin. Hộp thư chỉ có tin nhận từ lúc app chạy.</p>';
+ el.querySelectorAll('.conv').forEach(d=>d.onclick=()=>openConv(d.dataset.id))}
+let lastCount=0;
+async function openConv(id){cur=id;lastCount=-1;$('#ib').classList.add('open');$('#ch').innerHTML=`<div class="top"><button class="ghost back" id="bk">‹</button><b id="cn"></b><button class="ghost" id="an" style="margin-left:auto">Phân tích khách</button><button class="ghost" id="sv">Lưu vào khách hàng</button></div>
+ <div id="ap"></div><div class="msgs" id="ms"></div><div id="fb" style="padding:0 10px"></div><div class="send"><label class="btn ghost" style="background:#e8eef9;color:#0b5cd5" title="Đính kèm (tối đa 5 tệp × 25 MB)">📎<input type="file" id="fi" multiple hidden></label><textarea id="tx" placeholder="Nhập tin trả lời... (Ctrl+Enter để gửi)"></textarea><button id="sd">Gửi</button></div>`;
+ const att=[],redraw=fileBox($('#fb'),att);$('#fi').onchange=async e=>{att.push(...await upload(e.target.files));if(att.length>5){att.length=5;alert('Tối đa 5 tệp.')}e.target.value='';redraw()};
+ $('#an').onclick=async()=>{const a=await api(`/api/conversations/${id}/analyze`),p=a.portrait;$('#ap').innerHTML=`<div style="padding:10px 14px;background:#fffbea;border-bottom:1px solid #eef1f5;font-size:14px">
+  <div class="row"><b>Chân dung:</b> ${esc(p.name)} · ${esc(p.gender)} · ${esc(p.temperature)} · ${esc(p.status)}<a href="#" id="apx" style="margin-left:auto">Đóng</a></div>
+  <div>${[p.phone&&'SĐT '+p.phone,p.budget&&'Ngân sách '+p.budget,p.area&&'Khu vực '+p.area,p.project&&'Dự án '+p.project,p.need&&'Nhu cầu '+p.need].filter(Boolean).map(esc).join(' · ')||'<span class="muted">Chưa thấy thông tin nhu cầu.</span>'}</div>
+  <div><b>Tính cách (đoán DISC):</b> ${esc(a.disc.type)} — ${esc(a.disc.tip)} <small class="muted">${esc(a.disc.note)}</small></div>
+  <div><b>Tình huống:</b> ${esc(a.situation.name)}${a.situation.waiting?' · <b style="color:#d93a3a">khách đang chờ trả lời</b>':''}</div>
+  ${a.replies.map(r=>`<div class="row mt" style="flex-wrap:nowrap"><span style="flex:1">${esc(r)}</span><button class="ghost" data-r="${esc(r)}">Dùng câu này</button></div>`).join('')}</div>`;
+  $('#apx').onclick=e=>{e.preventDefault();$('#ap').innerHTML=''};$('#ap').querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>{$('#tx').value=b.dataset.r;$('#tx').focus()})};
+ $('#bk').onclick=()=>{cur=null;$('#ib').classList.remove('open')};
+ const send=async()=>{const t=$('#tx').value.trim();if(!t&&!att.length)return;$('#sd').disabled=true;try{await api(`/api/conversations/${id}/reply`,{method:'POST',body:{text:t,fileIds:att.map(f=>f.id)}});$('#tx').value='';att.length=0;redraw();loadMsgs()}catch(e){alert('Gửi lỗi: '+e.message)}$('#sd').disabled=false};
+ $('#sd').onclick=send;$('#tx').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))send()};await loadMsgs();loadConvs()}
+async function loadMsgs(quiet){const {conv,messages}=await api('/api/conversations/'+cur);if(!$('#ms'))return;
+ $('#cn').textContent=conv?.name||'';$('#sv').style.display=conv?.type?'none':'';$('#sv').onclick=async()=>{const sg=await api(`/api/conversations/${conv.id}/suggest`);editCustomer({...sg,status:'moi',source:'Zalo top'})};
+ if(quiet&&messages.length===lastCount)return;lastCount=messages.length;
+ $('#ms').innerHTML=messages.map(m=>`<div class="m ${m.is_self?'me':''}">${conv.type&&!m.is_self?`<div class="s">${esc(m.sender_name)}</div>`:''}${linkify(m.text)}<small>${fmt(m.ts)}</small></div>`).join('');$('#ms').scrollTop=1e9}
+// ===== Khách hàng =====
+let cf={q:'',status:'',temp:'',group:'',source:'',due:'',nc:'0'},ctab='crm',sel=new Set();
+const opts=(o,v,blank)=>(blank!=null?`<option value="">${blank}</option>`:'')+Object.entries(o).map(([k,x])=>`<option value="${k}" ${k===v?'selected':''}>${x}</option>`).join('');
+async function customers(){sel.clear();$('#view').innerHTML=`<div class="tabs"><button data-t="crm">Khách đang quản lý</button><button data-t="kho">Kho khách cá nhân</button><button data-t="nc">Không phải khách</button></div><div id="cv"></div>`;
+ document.querySelectorAll('.tabs button').forEach(b=>{b.classList.toggle('on',b.dataset.t===ctab);b.onclick=()=>{ctab=b.dataset.t;customers()}});
+ if(ctab==='kho')return kho();cf.nc=ctab==='nc'?'1':'0';
+ $('#cv').innerHTML=`<div class="card"><div class="row"><input id="cq" placeholder="Tìm tên, SĐT, dự án, khu vực..." value="${esc(cf.q)}">
+ <select id="fs">${opts(STATUS,cf.status,'Mọi trạng thái')}</select><select id="ft">${opts(META.temp,cf.temp,'Mọi mức độ')}</select>
+ <select id="fg">${opts(META.groups,cf.group,'Mọi hạng mục')}</select><select id="fo">${opts(Object.fromEntries(META.source.map(x=>[x,x])),cf.source,'Mọi nguồn')}</select>
+ <label class="row" style="flex:0;white-space:nowrap"><input type="checkbox" id="fd" style="width:auto" ${cf.due?'checked':''}>Đến hạn nhắc</label></div>
+ <div class="row mt"><button id="add">+ Thêm khách</button><a class="btn" id="xl" style="background:#1d7d46">Xuất Excel</a><label class="btn ghost" style="background:#e8eef9;color:#0b5cd5">Nhập Excel<input type="file" id="im" accept=".xlsx" hidden></label>
+ <span id="bk" style="display:none" class="row"><b id="bn"></b><select id="ba"><option value="">Thao tác hàng loạt...</option><optgroup label="Đổi trạng thái">${opts(Object.fromEntries(Object.entries(STATUS).map(([k,v])=>['status:'+k,v])))}</optgroup>
+ <optgroup label="Đổi mức độ">${opts(Object.fromEntries(Object.entries(META.temp).map(([k,v])=>['temperature:'+k,v])))}</optgroup><option value="not_customer:1">Đánh dấu không phải khách</option><option value="not_customer:0">Bỏ đánh dấu không phải khách</option><option value="delete:">Xóa</option></select></span>
+ <button class="ghost" id="sg" style="display:none">Gửi tin cho cả hạng mục</button></div></div><div class="card mt" style="overflow:auto"><div id="tb"></div></div>`;
+ const bind=(id,k,ev='onchange')=>$(id)[ev]=e=>{cf[k]=e.target.type==='checkbox'?(e.target.checked?'1':''):e.target.value;loadCus()};
+ bind('#cq','q','oninput');bind('#fs','status');bind('#ft','temp');bind('#fg','group');bind('#fo','source');bind('#fd','due');
+ $('#add').onclick=()=>editCustomer({status:'moi'});
+ $('#im').onchange=async e=>{const f=e.target.files[0];if(!f)return;const r=await fetch('/api/customers/import',{method:'POST',body:f});const j=await r.json();alert(r.ok?`Đã thêm ${j.added} khách, bỏ qua ${j.skipped} dòng (trùng SĐT hoặc thiếu tên).`:j.error);loadCus()};
+ $('#ba').onchange=async e=>{const [a,v]=e.target.value.split(':');if(!a)return;if(a==='delete'&&!confirm(`Xóa ${sel.size} khách?`))return e.target.value='';
+  await api('/api/customers/bulk',{method:'POST',body:{ids:[...sel],action:a,value:v}});sel.clear();loadCus()};
+ $('#sg').onclick=async()=>{const l=await api('/api/customers?'+new URLSearchParams(cf));goCampaign(l.filter(c=>c.zalo_id).map(c=>c.zalo_id))};loadCus()}
+async function loadCus(){const qs=new URLSearchParams(cf);$('#xl').href='/api/customers.xlsx?'+qs;const l=await api('/api/customers?'+qs);
+ $('#sg').style.display=cf.group?'':'none';$('#bk').style.display=sel.size?'':'none';$('#bn').textContent=`Đã chọn ${sel.size}`;
+ const tl=t=>t?`<span class="st" style="background:${{vip:'#fde2e2',nong:'#ffe6cc',am:'#fff6cc',lanh:'#e3eefc'}[t]}">${META.temp[t]}</span>`:'';
+ $('#tb').innerHTML=l.length?`<table><tr><th><input type="checkbox" id="all" style="width:auto"></th><th>Tên</th><th>SĐT</th><th>Mức độ</th><th>Trạng thái</th><th class="hide-m">Nhu cầu / Ngân sách</th><th class="hide-m">Dự án / Hạng mục</th><th class="hide-m">Nguồn</th><th class="hide-m">Liên hệ gần nhất</th></tr>
+ ${l.map(c=>`<tr data-id="${c.id}" style="cursor:pointer"><td><input type="checkbox" class="ck" value="${c.id}" ${sel.has(c.id)?'checked':''} style="width:auto"></td><td><b>${esc(c.name)}</b>${c.area?`<br><small class="muted">${esc(c.area)}</small>`:''}</td>
+ <td>${c.phone?`<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>`:''}</td><td>${tl(c.temperature)}</td><td><span class="st">${STATUS[c.status]||c.status}</span></td>
+ <td class="hide-m">${esc(c.need)} ${c.budget?'· '+esc(c.budget):''}</td><td class="hide-m">${esc(c.project)} ${(c.proj_groups||'').split(',').filter(Boolean).map(g=>`<span class="tag">${esc(META.groups[g]||g)}</span>`).join(' ')}</td>
+ <td class="hide-m">${esc(c.source)}</td><td class="hide-m">${esc(c.last_contact_at||'')}</td></tr>`).join('')}</table><p class="muted">${l.length} khách</p>`:'<p class="muted">Không có khách nào.</p>';
+ const all=$('#all');if(all)all.onclick=e=>{l.forEach(c=>e.target.checked?sel.add(c.id):sel.delete(c.id));loadCus()};
+ $('#tb').querySelectorAll('.ck').forEach(k=>k.onclick=e=>{e.stopPropagation();k.checked?sel.add(+k.value):sel.delete(+k.value);$('#bk').style.display=sel.size?'':'none';$('#bn').textContent=`Đã chọn ${sel.size}`});
+ $('#tb').querySelectorAll('tr[data-id]').forEach(tr=>tr.onclick=e=>{if(e.target.closest('a,input'))return;editCustomer(l.find(c=>c.id==tr.dataset.id))})}
+async function kho(){const l=await api('/api/personal-not-in-crm');$('#cv').innerHTML=`<div class="card"><p class="muted">Chat cá nhân trong hộp thư chưa có trong danh sách khách.</p>
+ ${l.length?`<table>${l.map(c=>`<tr><td><b>${esc(c.name||c.id)}</b><br><small class="muted">${esc(c.last_text)}</small></td><td style="width:1%"><button data-id="${c.id}">Lưu thành khách</button></td></tr>`).join('')}</table>`:'<p>Không còn ai.</p>'}</div>`;
+ $('#cv').querySelectorAll('button[data-id]').forEach(b=>b.onclick=async()=>{const sg=await api(`/api/conversations/${b.dataset.id}/suggest`);editCustomer({...sg,status:'moi',source:'Zalo top'})})}
+function editCustomer(c){const f=$('#cf');f.reset();$('#dt').textContent=c.id?'Sửa khách':'Thêm khách';
+ f.status.innerHTML=opts(STATUS);f.temperature.innerHTML=opts(META.temp,'','Chưa phân loại');f.source.innerHTML=opts(Object.fromEntries(META.source.map(x=>[x,x])),'','—');
+ for(const k of['name','phone','need','budget','project','note','status','zalo_id','temperature','gender','source','area','job','email','last_contact_at','proj_groups'])f[k].value=c[k]??'';
+ f.not_customer.checked=!!c.not_customer;const pg=c.proj_groups||',';
+ $('#pg').innerHTML=Object.entries(META.groups).map(([k,v])=>`<label class="row" style="flex:0;white-space:nowrap"><input type="checkbox" class="pgc" value="${k}" ${pg.includes(','+k+',')?'checked':''} style="width:auto">${v}</label>`).join('');
+ $('#del').style.display=c.id?'':'none';$('#del').onclick=async()=>{if(confirm('Xóa khách '+c.name+'?')){await api('/api/customers/'+c.id,{method:'DELETE'});dlg.close();route()}};
+ f.onsubmit=async e=>{e.preventDefault();f.proj_groups.value=','+[...document.querySelectorAll('.pgc:checked')].map(x=>x.value).join(',')+(document.querySelector('.pgc:checked')?',':'');
+  const b=Object.fromEntries(new FormData(f));b.not_customer=f.not_customer.checked?1:0;
+  try{await api(c.id?'/api/customers/'+c.id:'/api/customers',{method:c.id?'PUT':'POST',body:b});dlg.close();route()}catch(err){alert(err.message)}};dlg.showModal()}
+// ===== Lịch hẹn =====
+async function calendar(){const [l,care,st,cs]=await Promise.all([api('/api/appointments'),api('/api/care'),api('/api/appt-settings'),api('/api/customers')]);
+ const row=a=>`<tr data-id="${a.id}" style="cursor:pointer"><td>${esc(a.at.replace('T',' '))}</td><td><b>${esc(a.name)}</b></td><td class="hide-m">${esc(a.place)}</td><td><span class="st">${META.astatus[a.status]}</span></td><td class="hide-m">${esc(a.result||a.note)}</td></tr>`;
+ $('#view').innerHTML=`<div class="grid"><div class="card"><h3>Cần chăm sóc (${care.due.length})</h3>${care.due.slice(0,15).map(c=>`<div>${esc(c.name)} <span class="tag">${META.temp[c.temperature]||'Chưa phân loại'}</span> <small class="muted">lần cuối: ${esc(c.last_contact_at||'chưa có')}</small></div>`).join('')||'<p class="muted">Không có.</p>'}</div>
+ <div class="card"><h3>Lịch 48 giờ tới (${care.upcoming.length})</h3>${care.upcoming.map(a=>`<div>${esc(a.at.replace('T',' '))} – <b>${esc(a.name)}</b></div>`).join('')||'<p class="muted">Không có.</p>'}
+ <h3>Buổi gặp chưa ghi kết quả (${care.noResult.length})</h3>${care.noResult.slice(0,10).map(a=>`<div>${esc(a.at.replace('T',' '))} – ${esc(a.name)}</div>`).join('')||'<p class="muted">Không có.</p>'}</div></div>
+ <div class="card mt"><div class="row"><h3 style="margin:0">Lịch hẹn</h3><button id="na" style="margin-left:auto">+ Thêm lịch</button></div><div style="overflow:auto"><table class="mt"><tr><th>Thời gian</th><th>Khách</th><th class="hide-m">Địa điểm</th><th>Trạng thái</th><th class="hide-m">Kết quả / ghi chú</th></tr>${l.map(row).join('')}</table></div></div>
+ <div class="card mt"><h3>Tự nhắn Zalo nhắc lịch cho khách (trước 5 tiếng và 2 tiếng, không gửi 21:30–7:00)</h3><label class="row"><input type="checkbox" id="ron" style="width:auto" ${st.on?'checked':''}>Bật</label>
+ <textarea id="rt" rows="3" class="mt">${esc(st.tpl)}</textarea><p class="muted">Biến: {ten} {gio} {ngay} {dia_diem}. Chỉ gửi cho khách có Zalo trong hộp thư.</p><button id="rs">Lưu</button></div>`;
+ $('#rs').onclick=async()=>{await api('/api/appt-settings',{method:'POST',body:{tpl:$('#rt').value,on:$('#ron').checked}});alert('Đã lưu.')};
+ const edit=(a={status:'sap-toi'})=>{const d=document.createElement('dialog');d.innerHTML=`<form><h3>${a.id?'Sửa':'Thêm'} lịch hẹn</h3><label>Khách *</label><select name="customer_id">${cs.map(c=>`<option value="${c.id}" ${c.id==a.customer_id?'selected':''}>${esc(c.name)} ${esc(c.phone||'')}</option>`).join('')}</select>
+  <label>Thời gian *</label><input type="datetime-local" name="at" value="${esc(a.at||'')}" required><label>Địa điểm</label><input name="place" value="${esc(a.place||'')}">
+  <label>Trạng thái</label><select name="status">${opts(META.astatus,a.status)}</select><label>Ghi chú</label><input name="note" value="${esc(a.note||'')}"><label>Kết quả buổi gặp</label><textarea name="result">${esc(a.result||'')}</textarea>
+  <p class="row"><button>Lưu</button><button type="button" class="ghost" id="x">Hủy</button>${a.id?'<button type="button" class="danger" id="dl" style="margin-left:auto">Xóa</button>':''}</p></form>`;document.body.append(d);d.showModal();
+  d.querySelector('#x').onclick=()=>d.remove();if(a.id)d.querySelector('#dl').onclick=async()=>{if(confirm('Xóa lịch?')){await api('/api/appointments/'+a.id,{method:'DELETE'});d.remove();calendar()}};
+  d.querySelector('form').onsubmit=async e=>{e.preventDefault();try{await api(a.id?'/api/appointments/'+a.id:'/api/appointments',{method:a.id?'PUT':'POST',body:Object.fromEntries(new FormData(e.target))});d.remove();calendar()}catch(err){alert(err.message)}}};
+ $('#na').onclick=()=>cs.length?edit():alert('Hãy thêm khách trước.');$('#view').querySelectorAll('tr[data-id]').forEach(tr=>tr.onclick=()=>edit(l.find(a=>a.id==tr.dataset.id)))}
+// ===== Chiến dịch (gửi có kiểm soát) =====
+let preset=null;function goCampaign(ids){preset=ids;location.hash='#chien-dich'}
+async function campaign(){const [b,convs,frd]=await Promise.all([api('/api/broadcasts'),api('/api/conversations'),api('/api/friends')]);const personal=convs.filter(c=>!c.type);
+ const picked=new Set((preset||[]).filter(id=>personal.some(c=>c.id===id)));preset=null;
+ $('#view').innerHTML=`<div class="card"><div class="row"><h3 style="margin:0">Lời mời kết bạn gửi tới (${frd.list.filter(x=>x.status==='cho').length} đang chờ)</h3><a class="btn ghost" style="margin-left:auto;background:#e8eef9;color:#0b5cd5" href="#them">Xem & xử lý</a></div></div>
+ <div class="card mt"><h3>Gửi tin có kiểm soát</h3>${b.paused?'<div class="warn"><b>Đang BẬT STOP toàn hệ thống:</b> mọi đợt gửi bị tạm dừng.</div>':''}
+ <p class="muted">Chỉ gửi cho chat CÁ NHÂN đã có trong hộp thư. Rào chắn: tối đa ${b.limit.perBatch} người/đợt, ${b.limit.perDay} tin/ngày (hôm nay đã gửi ${b.sentToday}), mỗi tin cách ${b.limit.minSec}–${b.limit.maxSec} giây ngẫu nhiên, 1 đợt tại một thời điểm, tự dừng khi lỗi liên tiếp 3 lần hoặc mất kết nối.</p>
+ <div class="row"><select id="tp"><option value="">Chọn tin mẫu...</option>${b.templates.map(t=>`<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select><button class="ghost" id="stp">Lưu làm tin mẫu</button><button class="ghost" id="dtp">Xóa mẫu</button></div>
+ <div class="row mt"><label class="btn ghost" style="background:#e8eef9;color:#0b5cd5">📎 Đính kèm tệp<input type="file" id="bfi" multiple hidden></label><span id="bfb"></span></div><textarea id="bt" rows="5" class="mt" placeholder="Nội dung. {ten} = tên người nhận. {Chào|Dạ chào|Xin chào} = đổi câu ngẫu nhiên cho mỗi người."></textarea>
+ <div class="row mt"><input id="pq" placeholder="Lọc người nhận"><button class="ghost" id="pa">Chọn hết (đang lọc)</button><button class="ghost" id="pn">Bỏ chọn</button><b id="pc"></b></div><div class="pick mt" id="pl"></div>
+ <div class="row mt"><label>Hẹn giờ (bỏ trống = gửi ngay)</label><input type="datetime-local" id="ra" style="max-width:230px"></div>
+ <label class="row mt"><input type="checkbox" id="ok" style="width:auto">Tôi hiểu rủi ro: gửi nhiều tin giống nhau có thể khiến Zalo hạn chế hoặc khóa nick.</label>
+ <p class="row"><button id="go">Bắt đầu đợt gửi</button><button class="danger" id="stop" style="margin-left:auto">${b.paused?'Tắt STOP':'STOP toàn hệ thống'}</button></p></div>
+ <div class="card mt"><h3>Các đợt gần đây</h3><div style="overflow:auto"><table><tr><th>#</th><th>Tạo lúc</th><th>Trạng thái</th><th>Đã gửi</th><th>Lỗi</th><th class="hide-m">Ghi chú</th><th></th></tr>
+ ${b.list.map(x=>`<tr><td>${x.id}</td><td>${esc(x.run_at?.replace('T',' ')||x.created_at)}</td><td><span class="st">${{cho:'Chờ','dang-gui':'Đang gửi','hen-gio':'Hẹn giờ',xong:'Xong','da-dung':'Đã dừng'}[x.status]}</span></td><td>${x.sent}/${x.total}</td><td>${x.failed}</td><td class="hide-m">${esc(x.note||'')}</td>
+ <td>${['cho','dang-gui','hen-gio'].includes(x.status)?`<button class="danger" data-stop="${x.id}">Dừng</button>`:''}</td></tr>`).join('')}</table></div></div>`;
+ const draw=()=>{const q=$('#pq').value.toLowerCase();const vis=personal.filter(c=>(c.name||'').toLowerCase().includes(q));
+  $('#pl').innerHTML=vis.map(c=>`<label class="row" style="padding:3px 0"><input type="checkbox" value="${c.id}" style="width:auto" ${picked.has(c.id)?'checked':''}>${esc(c.name||c.id)}${c.customer_id?' <span class="tag">Khách</span>':''}</label>`).join('')||'<p class="muted">Chưa có chat cá nhân.</p>';
+  $('#pl').querySelectorAll('input').forEach(i=>i.onchange=()=>{i.checked?picked.add(i.value):picked.delete(i.value);cnt()});cnt();return vis};
+ const cnt=()=>$('#pc').textContent=`Đã chọn ${picked.size}/${b.limit.perBatch}`;
+ $('#pq').oninput=draw;$('#pa').onclick=()=>{draw().forEach(c=>{if(picked.size<b.limit.perBatch)picked.add(c.id)});draw()};$('#pn').onclick=()=>{picked.clear();draw()};draw();
+ $('#tp').onchange=e=>{const t=b.templates.find(t=>t.id==e.target.value);if(t)$('#bt').value=t.text};
+ $('#stp').onclick=async()=>{const n=prompt('Tên tin mẫu:');if(n){await api('/api/templates',{method:'POST',body:{name:n,text:$('#bt').value}});campaign()}};
+ $('#dtp').onclick=async()=>{if($('#tp').value&&confirm('Xóa tin mẫu này?')){await api('/api/templates/'+$('#tp').value,{method:'DELETE'});campaign()}};
+ const batt=[],bdraw=fileBox($('#bfb'),batt);$('#bfi').onchange=async e=>{batt.push(...await upload(e.target.files));if(batt.length>5){batt.length=5;alert('Tối đa 5 tệp.')}e.target.value='';bdraw()};
+ $('#go').onclick=async()=>{try{await api('/api/broadcasts',{method:'POST',body:{text:$('#bt').value,convIds:[...picked],confirm:$('#ok').checked,runAt:$('#ra').value||null,fileIds:batt.map(f=>f.id)}});alert('Đã tạo đợt gửi.');campaign()}catch(e){alert(e.message)}};
+ $('#stop').onclick=async()=>{await api('/api/broadcast-pause',{method:'POST',body:{paused:!b.paused}});campaign()};
+ $('#view').querySelectorAll('[data-stop]').forEach(x=>x.onclick=async()=>{await api(`/api/broadcasts/${x.dataset.stop}/stop`,{method:'POST'});setTimeout(campaign,800)});
+ timer=setInterval(async()=>{const n=await api('/api/broadcasts');if(n.list[0]&&(n.list[0].sent!==b.list[0]?.sent||n.list[0].status!==b.list[0]?.status)&&!document.activeElement.closest('textarea,input'))campaign()},5000)}
+// ===== Báo cáo + Bản tin =====
+let rtab='bantin',ncat='';
+async function reportView(){$('#view').innerHTML=`<div class="tabs"><button data-t="bantin">Bản tin hôm nay</button><button data-t="team">Ban điều hành</button><button data-t="tong">Tổng quan</button><button data-t="khach">Khách & Lead</button><button data-t="nhom">Nhóm</button><button data-t="do">Đo lường</button><button data-t="cb">Cảnh báo</button></div><div id="rv"><p class="muted">Đang tải...</p></div>`;
+ document.querySelectorAll('.tabs button').forEach(b=>{b.classList.toggle('on',b.dataset.t===rtab);b.onclick=()=>{rtab=b.dataset.t;reportView()}});
+ if(rtab==='bantin')return bantin();if(rtab==='team')return teamView();const r=await api('/api/report?days=7'),rv=$('#rv');
+ const bars=l=>{const m=Math.max(1,...l.map(x=>x.n));return l.map(x=>`<div class="row" style="flex-wrap:nowrap"><span style="width:140px">${esc(x.name)}</span><div style="flex:1"><div class="bar" style="width:${x.n*100/m}%"></div></div><b style="width:40px;text-align:right">${x.n}</b></div>`).join('')||'<p class="muted">Chưa có dữ liệu.</p>'};
+ const o=r.overview;
+ if(rtab==='tong')rv.innerHTML=`<div class="grid"><div class="card"><div class="muted">Tin nhận 7 ngày</div><div class="kpi">${o.inMsgs}</div><small class="muted">7 ngày trước đó: ${o.prevInMsgs}</small></div>
+  <div class="card"><div class="muted">Tin đã gửi</div><div class="kpi">${o.outMsgs}</div></div><div class="card"><div class="muted">Người nhắn riêng</div><div class="kpi">${o.people}</div></div><div class="card"><div class="muted">Nhóm có hoạt động</div><div class="kpi">${o.groups}</div></div></div>
+  <div class="card mt"><h3>Chủ đề khách hỏi (dò theo từ khóa)</h3>${bars(o.topics)}</div>`;
+ if(rtab==='khach')rv.innerHTML=`<div class="grid"><div class="card"><div class="muted">Khách mới 7 ngày</div><div class="kpi">${r.leads.newCount}</div></div></div><div class="grid mt"><div class="card"><h3>Theo trạng thái</h3>${bars(r.leads.byStatus)}</div><div class="card"><h3>Theo mức độ</h3>${bars(r.leads.byTemp)}</div><div class="card"><h3>Theo nguồn</h3>${bars(r.leads.bySource)}</div></div>`;
+ if(rtab==='nhom')rv.innerHTML=`<div class="card"><h3>Nhóm sôi nổi nhất 7 ngày</h3><table><tr><th>Nhóm</th><th>Số tin</th><th>Người nhắn</th></tr>${r.groups.map(g=>`<tr><td>${esc(g.name)}</td><td>${g.n}</td><td>${g.people}</td></tr>`).join('')}</table></div>`;
+ if(rtab==='do')rv.innerHTML=`<div class="card"><h3>Tỉ lệ trả lời sau đợt gửi (khách nhắn lại trong 3 ngày)</h3><table><tr><th>Đợt</th><th>Ngày</th><th>Đã gửi</th><th>Trả lời</th><th>Tỉ lệ</th></tr>${r.measure.map(m=>`<tr><td>#${m.id}</td><td>${esc(m.at)}</td><td>${m.sent}</td><td>${m.replied}</td><td><b>${m.rate}%</b></td></tr>`).join('')}</table></div>`;
+ if(rtab==='cb')rv.innerHTML=`<div class="card">${r.warn.map(w=>`<div class="warn">${esc(w)}</div>`).join('')||'<p>Không có cảnh báo.</p>'}${r.unanswered.length?`<h3>Khách chờ trả lời</h3>${r.unanswered.map(c=>`<div><a href="#chat" onclick="cur='${c.id}'">${esc(c.name||c.id)}</a> <small class="muted">${fmt(c.last_at)}</small></div>`).join('')}`:''}</div>`}
+async function bantin(){const rv=$('#rv');let d;try{d=await api('/api/bantin')}catch(e){rv.innerHTML=`<p class="err">${esc(e.message)}</p>`;return}
+ const item=i=>`<div class="news"><a href="${esc(i.link)}" target="_blank" rel="noopener">${esc(i.title)}</a><br><small class="muted">${esc(i.source)} · ${new Date(i.date).toLocaleString('vi-VN')} · ${esc(d.cats[i.cat]||'')}</small><p>${esc(i.sapo)}</p></div>`;
+ const sec=reg=>{const l=d.items.filter(i=>i.region===reg&&(!ncat||i.cat===ncat)).slice(0,40);return l.map(item).join('')||'<p class="muted">Không có tin.</p>'};
+ rv.innerHTML=`<div class="card"><div class="row"><select id="nc">${opts(d.cats,ncat,'Mọi chủ đề')}</select><input id="nq" placeholder="Tìm tin (gửi từ khóa lên Google News)"><button id="ns">Tìm</button><button class="ghost" id="nr">Tải lại</button></div>
+ <p class="muted">Cập nhật ${new Date(d.at).toLocaleTimeString('vi-VN')}. Tóm tắt = sapo của báo. ${d.errors.length?'Không tải được: '+esc(d.errors.join(', ')):''}</p><div id="nsr"></div></div>
+ <div class="card mt"><h3>Gửi bản tin + báo cáo cho bạn</h3><p class="muted">Chỉ gửi cho 1 người trong danh sách bạn bè Zalo đã đồng ý nhận. Báo cáo chỉ có số liệu, không có tên/SĐT/nội dung khách.</p>
+ <div class="row"><select id="shf"><option value="">Bấm "Tải danh sách bạn" trước</option></select><button class="ghost" id="shl">Tải danh sách bạn</button><button class="ghost" id="shc">Soạn</button></div>
+ <textarea id="sht" rows="8" class="mt" placeholder="Bấm Soạn để tạo nội dung, sửa nếu cần rồi bấm Gửi."></textarea><button id="shs" class="mt">Gửi</button></div>
+ <div class="card mt"><h3>Tin hợp với khách (soạn sẵn, sếp tự bấm Gửi)</h3><div id="nm"><p class="muted">Đang ghép...</p></div></div>
+ <div class="grid mt"><div class="card"><h3>Báo trong nước</h3>${sec('vn')}</div><div class="card"><h3>Báo thế giới</h3>${sec('world')}</div></div>`;
+ $('#nc').onchange=e=>{ncat=e.target.value;bantin()};
+ $('#shl').onclick=async()=>{try{const f=await api('/api/share/friends');$('#shf').innerHTML='<option value="">Chọn người nhận...</option>'+f.list.map(x=>`<option value="${x.id}" ${x.id===f.last?'selected':''}>${esc(x.name)}</option>`).join('')}catch(e){alert(e.message)}};
+ $('#shc').onclick=async()=>{$('#sht').value=(await api('/api/share/compose')).text};
+ $('#shs').onclick=async()=>{const f=$('#shf');if(!f.value)return alert('Chọn người nhận trước.');if(!$('#sht').value.trim())return alert('Bấm Soạn trước.');
+  if(!confirm('Gửi bản tin cho '+f.options[f.selectedIndex].text+'?'))return;try{await api('/api/share/send',{method:'POST',body:{friendId:f.value,text:$('#sht').value}});alert('Đã gửi.')}catch(e){alert(e.message)}};$('#nr').onclick=async()=>{await api('/api/bantin?force=1');bantin()};
+ const s=async()=>{const q=$('#nq').value.trim();if(!q)return;$('#nsr').innerHTML='Đang tìm...';const l=await api('/api/bantin/search?q='+encodeURIComponent(q));$('#nsr').innerHTML=`<h3>Kết quả: ${esc(q)}</h3>`+(l.map(i=>item({...i,cat:i.cat})).join('')||'Không thấy.')};
+ $('#ns').onclick=s;$('#nq').onkeydown=e=>{if(e.key==='Enter')s()};
+ const m=await api('/api/bantin/matches');$('#nm').innerHTML=m.map((x,i)=>`<div class="mt"><b>${esc(x.customer.name)}</b> ← ${esc(x.news.title)}<textarea rows="3" id="md${i}">${esc(x.draft)}</textarea><button data-i="${i}">Gửi cho ${esc(x.customer.name)}</button></div>`).join('')||'<p class="muted">Chưa có tin khớp với khu vực/dự án của khách.</p>';
+ $('#nm').querySelectorAll('button[data-i]').forEach(b=>b.onclick=async()=>{const x=m[b.dataset.i];if(!confirm('Gửi tin này cho '+x.customer.name+'?'))return;
+  try{await api(`/api/conversations/${x.customer.zalo_id}/reply`,{method:'POST',body:{text:$('#md'+b.dataset.i).value}});b.textContent='Đã gửi';b.disabled=true}catch(e){alert(e.message)}})}
+async function teamView(){const t=await api('/api/team'),rv=$('#rv'),R=t.report;
+ rv.innerHTML=`<div class="card"><h3>Giám đốc – việc ưu tiên hôm nay</h3>${t.director.map((x,i)=>`<div class="warn"><b>${i+1}.</b> ${esc(x)}</div>`).join('')||'<p>Không có việc gấp.</p>'}</div>
+ <div class="grid mt"><div class="card"><h3>Phòng Báo cáo</h3><p>Tin khách nhắn 7 ngày: <b>${R.inMsgs}</b> (tuần trước ${R.prev}${R.diff!=null?`, ${R.diff>=0?'+':''}${R.diff}%`:''})</p><p>Người nhắn riêng: <b>${R.people}</b> · Khách mới: <b>${R.newLeads}</b></p><p>Chủ đề hỏi nhiều nhất: <b>${esc(R.topTopic?.n?R.topTopic.name:'chưa có')}</b></p></div>
+ <div class="card"><h3>Phòng Phân loại (${t.classify.length})</h3>${t.classify.map(c=>`<div class="row" style="padding:3px 0"><span style="flex:1">${esc(c.name)}: ${esc(c.from)} → <b>${esc(c.to)}</b></span><button class="ghost" data-id="${c.id}" data-t="${c.suggest}">Áp dụng</button></div>`).join('')||'<p class="muted">Không có gợi ý.</p>'}</div></div>
+ <div class="card mt"><h3>Phòng Chăm sóc (${t.caring.length}) – soạn sẵn, sếp tự bấm Gửi</h3>${t.caring.map((c,i)=>`<div class="mt"><b>${esc(c.name)}</b> <span class="tag">${esc(META.temp[c.temperature]||'Chưa phân loại')}</span><textarea rows="2" id="cd${i}">${esc(c.draft)}</textarea>${c.zalo_id?`<button data-c="${i}">Gửi</button>`:'<small class="muted">Khách chưa có Zalo trong hộp thư – hãy gọi điện.</small>'}</div>`).join('')||'<p class="muted">Không có khách quá hạn.</p>'}</div>
+ <div class="card mt"><h3>Phòng Thị trường</h3>${t.market.map(m=>`<div class="news"><b>${esc(m.customer.name)}</b> ← <a href="${esc(m.news.link)}" target="_blank" rel="noopener">${esc(m.news.title)}</a></div>`).join('')||'<p class="muted">Chưa có tin khớp (vào tab Bản tin để gửi).</p>'}</div>`;
+ rv.querySelectorAll('[data-t]').forEach(b=>b.onclick=async()=>{await api('/api/team/temp',{method:'POST',body:{id:b.dataset.id,temperature:b.dataset.t}});b.textContent='Đã áp dụng';b.disabled=true});
+ rv.querySelectorAll('[data-c]').forEach(b=>b.onclick=async()=>{const c=t.caring[b.dataset.c];if(!confirm('Gửi tin cho '+c.name+'?'))return;try{await api(`/api/conversations/${c.zalo_id}/reply`,{method:'POST',body:{text:$('#cd'+b.dataset.c).value}});b.textContent='Đã gửi';b.disabled=true}catch(e){alert(e.message)}})}
+// ===== Thêm: lời mời kết bạn + cài đặt =====
+async function more(){const [f,s]=await Promise.all([api('/api/friends'),api('/api/settings')]);const c=f.cfg;
+ $('#view').innerHTML=`<div class="card row"><h3 style="margin:0">Nick Zalo phụ cho nhân viên</h3><a class="btn" href="/phu.html" style="margin-left:auto">Quản lý nick phụ</a></div><div class="card mt"><div class="row"><h3 style="margin:0">Lời mời kết bạn người khác gửi tới</h3><span class="muted">Hôm nay đã chấp nhận ${f.status.todayAccepted}/${f.status.limit}</span>
+ ${f.status.running?`<button class="danger" id="fx" style="margin-left:auto">Dừng (đã nhận ${f.status.done})</button>`:'<button id="fa" style="margin-left:auto">Chấp nhận tất cả (cách 20–60 giây)</button>'}</div>
+ <p class="muted">Chỉ hiện lời mời đến từ lúc app chạy. App không gửi lời mời kết bạn đi.</p>
+ <table>${f.list.map(x=>`<tr><td><b>${esc(x.name)}</b><br><small class="muted">${esc(x.message)} · ${fmt(x.at)}</small></td><td style="width:1%;white-space:nowrap">${x.status==='cho'?`<button data-a="${x.uid}">Chấp nhận</button> <button class="ghost" data-r="${x.uid}">Từ chối</button>`:`<span class="st">${{'da-nhan':'Đã chấp nhận','tu-choi':'Đã từ chối'}[x.status]}</span>`}</td></tr>`).join('')||'<tr><td class="muted">Chưa có lời mời.</td></tr>'}</table>
+ <h4>Cài đặt</h4><label class="row"><input type="checkbox" id="cg" style="width:auto" ${c.greet?'checked':''}>Tự gửi lời chào sau khi chấp nhận</label><textarea id="cgt" rows="2">${esc(c.greetText)}</textarea>
+ <label class="row"><input type="checkbox" id="cs" style="width:auto" ${c.saveCrm?'checked':''}>Tự lưu vào Khách hàng</label><label class="row"><input type="checkbox" id="ca" style="width:auto" ${c.auto?'checked':''}>Tự chấp nhận (10 phút/lần)</label><button id="csv">Lưu cài đặt</button></div>
+ <div class="card mt"><h3>Cài đặt chung</h3><label class="row"><input type="checkbox" id="as" style="width:auto" ${s.autosave?'checked':''}>Tự lưu người nhắn có dấu hiệu là khách (SĐT, ngân sách, dự án) vào Khách hàng</label>
+ <h4>Thông báo về điện thoại (app ntfy)</h4><label class="row"><input type="checkbox" id="no" style="width:auto" ${s.notify.on?'checked':''}>Bật thông báo</label>
+ <p class="muted">Cài app <b>ntfy</b> trên điện thoại → Subscribe → nhập kênh: <code>${esc(s.notify.topic)}</code>. Thông báo chỉ có số lượng tin và giờ hẹn, không có tên/SĐT/nội dung khách.</p>
+ <div class="row"><button id="ss">Lưu</button><button class="ghost" id="nt">Gửi thử</button></div><h4>Mã truy cập cho điện thoại</h4><p><b style="font-size:20px">${esc(s.accessCode)}</b></p></div>`;
+ $('#view').querySelectorAll('[data-a]').forEach(b=>b.onclick=async()=>{try{await api(`/api/friends/${b.dataset.a}/accept`,{method:'POST'});more()}catch(e){alert(e.message)}});
+ $('#view').querySelectorAll('[data-r]').forEach(b=>b.onclick=async()=>{try{await api(`/api/friends/${b.dataset.r}/reject`,{method:'POST'});more()}catch(e){alert(e.message)}});
+ if($('#fa'))$('#fa').onclick=async()=>{try{await api('/api/friends-accept-all',{method:'POST'});more()}catch(e){alert(e.message)}};if($('#fx'))$('#fx').onclick=async()=>{await api('/api/friends-stop',{method:'POST'});more()};
+ $('#csv').onclick=async()=>{await api('/api/friends/cfg',{method:'POST',body:{greet:$('#cg').checked,greetText:$('#cgt').value,saveCrm:$('#cs').checked,auto:$('#ca').checked}});alert('Đã lưu.')};
+ $('#ss').onclick=async()=>{await api('/api/settings',{method:'POST',body:{autosave:$('#as').checked,notify:$('#no').checked}});alert('Đã lưu.')};$('#nt').onclick=()=>api('/api/notify-test',{method:'POST'}).then(()=>alert('Đã gửi thử (cần bật thông báo trước).'))}
+addEventListener('hashchange',route);api('/api/meta').then(m=>{META=m;STATUS=m.status;route()});
