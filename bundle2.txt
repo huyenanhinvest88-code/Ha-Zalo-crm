@@ -1,0 +1,318 @@
+@@@FILE db.js
+// db.js — Cơ sở dữ liệu SQLite cục bộ (data/zalocrm.db)
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+fs.mkdirSync('data', { recursive: true });
+export const db = new DatabaseSync(process.env.ZALOCRM_DB || 'data/zalocrm.db');
+db.exec(`
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS customers(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, phone TEXT, need TEXT,
+  budget TEXT, project TEXT, note TEXT, status TEXT DEFAULT 'moi', zalo_id TEXT,
+  created_at TEXT DEFAULT (datetime('now','localtime')), updated_at TEXT DEFAULT (datetime('now','localtime')));
+CREATE TABLE IF NOT EXISTS conversations(
+  id TEXT PRIMARY KEY, type INTEGER DEFAULT 0, name TEXT, last_text TEXT, last_at INTEGER DEFAULT 0, unread INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS messages(
+  id TEXT PRIMARY KEY, conv_id TEXT, sender_id TEXT, sender_name TEXT, text TEXT, is_self INTEGER, ts INTEGER);
+CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conv_id, ts);
+`);
+// --- Bước 2: cột mới + bảng mới (tự thêm nếu thiếu) ---
+const cols = db.prepare('PRAGMA table_info(customers)').all().map(c => c.name);
+for (const [c, t] of [['gender', 'TEXT'], ['temperature', 'TEXT'], ['area', 'TEXT'], ['source', 'TEXT'], ['email', 'TEXT'], ['job', 'TEXT'],
+  ['last_contact_at', 'TEXT'], ['proj_groups', "TEXT DEFAULT ','"], ['proj_groups_off', "TEXT DEFAULT ','"], ['not_customer', 'INTEGER DEFAULT 0']])
+  if (!cols.includes(c)) db.exec(`ALTER TABLE customers ADD COLUMN ${c} ${t}`);
+db.exec(`
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS appointments(id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER, at TEXT, place TEXT, note TEXT,
+  status TEXT DEFAULT 'sap-toi', result TEXT, created_at TEXT DEFAULT (datetime('now','localtime')));
+CREATE TABLE IF NOT EXISTS appt_reminders(appt_id INTEGER, mark INTEGER, sent_at TEXT, PRIMARY KEY(appt_id, mark));
+CREATE TABLE IF NOT EXISTS templates(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, text TEXT);
+CREATE TABLE IF NOT EXISTS broadcasts(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, status TEXT, run_at TEXT, total INTEGER, sent INTEGER DEFAULT 0,
+  failed INTEGER DEFAULT 0, note TEXT, created_at TEXT DEFAULT (datetime('now','localtime')), finished_at TEXT);
+CREATE TABLE IF NOT EXISTS broadcast_items(bid INTEGER, conv_id TEXT, name TEXT, status TEXT DEFAULT 'cho', sent_at INTEGER, error TEXT);
+CREATE TABLE IF NOT EXISTS friend_reqs(uid TEXT PRIMARY KEY, name TEXT, message TEXT, at INTEGER, status TEXT DEFAULT 'cho');
+`);
+export const getSet = (k, d = null) => { const r = db.prepare('SELECT v FROM settings WHERE k=?').get(k); return r ? JSON.parse(r.v) : d; };
+export const setSet = (k, v) => db.prepare('INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').run(k, JSON.stringify(v));
+@@@FILE files.js
+// files.js — Đính kèm tệp: lưu data/uploads, tối đa 5 tệp × 25 MB, chặn tệp chạy được, tự dọn sau 14 ngày.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { db } from './db.js';
+const DIR = 'data/uploads'; fs.mkdirSync(DIR, { recursive: true });
+db.exec(`CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, name TEXT, path TEXT, size INTEGER, created_at INTEGER)`);
+const BLOCK = /\.(exe|bat|cmd|com|msi|scr|ps1|vbs|js|jar|sh|dll|reg|lnk|hta)$/i;
+export const MAX = { count: 5, size: 25 * 1024 * 1024 };
+export function save(name, buf) {
+  name = path.basename(String(name || 'tep')).replace(/[\\/:*?"<>|]/g, '_').slice(0, 120);
+  if (!/\.[a-z0-9]{1,6}$/i.test(name)) throw new Error('Tệp cần có đuôi (.jpg, .pdf...).');
+  if (BLOCK.test(name)) throw new Error('Không cho phép loại tệp này.');
+  if (!buf?.length) throw new Error('Tệp trống.'); if (buf.length > MAX.size) throw new Error('Tệp quá 25 MB.');
+  const id = crypto.randomBytes(8).toString('hex'), p = path.join(DIR, id + '-' + name);
+  fs.writeFileSync(p, buf);
+  db.prepare('INSERT INTO files VALUES(?,?,?,?,?)').run(id, name, p, buf.length, Date.now());
+  return { id, name, size: buf.length };
+}
+// Chuyển danh sách id -> tệp đính kèm cho zca-js
+export function attachments(ids = []) {
+  ids = [...new Set(ids || [])]; if (!ids.length) return undefined;
+  if (ids.length > MAX.count) throw new Error('Tối đa 5 tệp mỗi lần gửi.');
+  return ids.map(id => { const f = db.prepare('SELECT * FROM files WHERE id=?').get(id);
+    if (!f || !fs.existsSync(f.path)) throw new Error('Tệp đính kèm không còn, hãy tải lại.');
+    const data = fs.readFileSync(f.path); return { data, filename: f.name, metadata: { totalSize: data.length } }; });
+}
+export const names = (ids = []) => (ids || []).map(id => db.prepare('SELECT name FROM files WHERE id=?').get(id)?.name).filter(Boolean);
+export function cleanup() {
+  for (const f of db.prepare('SELECT * FROM files WHERE created_at<?').all(Date.now() - 14 * 864e5)) {
+    try { fs.unlinkSync(f.path); } catch {} db.prepare('DELETE FROM files WHERE id=?').run(f.id);
+  }
+}
+@@@FILE friends.js
+// friends.js — CHỈ xem/chấp nhận/từ chối lời mời NGƯỜI KHÁC gửi tới. KHÔNG gửi lời mời kết bạn đi.
+// Chấp nhận nhiều: ≤50/ngày, cách 20–60 giây, 1 lượt/lúc, có Dừng, tự dừng khi lỗi 3 lần/mất kết nối.
+import { FriendEventType } from 'zca-js';
+import { db, getSet, setSet } from './db.js';
+import { state } from './zalo.js';
+import { sendTo } from './inbox.js';
+import { create } from './customers.js';
+import { paused } from './broadcast.js';
+const DEF = { greet: true, greetText: 'Dạ em chào {ten}, em là Huyền Anh. Cảm ơn {ten} đã kết bạn, {ten} quan tâm khu vực/dự án nào em gửi thông tin nhé.', saveCrm: true, auto: false };
+export const cfg = () => ({ ...DEF, ...getSet('friends_cfg', {}) });
+export const setCfg = (b) => setSet('friends_cfg', { ...cfg(), ...b });
+let run = null;
+export function listen(api) {
+  api.listener.on('friend_event', async (ev) => {
+    if (ev.type !== FriendEventType.REQUEST || ev.isSelf) return;
+    const uid = ev.data.fromUid; let name = uid;
+    try { const p = (await api.getUserInfo(uid))?.changed_profiles?.[uid]; name = p?.displayName || p?.zaloName || uid; } catch {}
+    db.prepare(`INSERT INTO friend_reqs(uid,name,message,at,status) VALUES(?,?,?,?,'cho') ON CONFLICT(uid) DO UPDATE SET message=excluded.message, at=excluded.at, status='cho'`)
+      .run(uid, name, ev.data.message || '', Date.now());
+  });
+}
+export const list = () => db.prepare('SELECT * FROM friend_reqs ORDER BY at DESC LIMIT 300').all();
+const acceptedToday = () => db.prepare(`SELECT COUNT(*) n FROM friend_reqs WHERE status='da-nhan' AND date(at/1000,'unixepoch','localtime')=date('now','localtime')`).get().n;
+async function acceptOne(uid) {
+  const r = db.prepare('SELECT * FROM friend_reqs WHERE uid=?').get(uid); if (!r) throw new Error('Không thấy lời mời.');
+  await state.api.acceptFriendRequest(uid);
+  db.prepare("UPDATE friend_reqs SET status='da-nhan', at=? WHERE uid=?").run(Date.now(), uid);
+  const c = cfg();
+  if (c.saveCrm && !db.prepare('SELECT 1 FROM customers WHERE zalo_id=?').get(uid)) try { create({ name: r.name, zalo_id: uid, source: 'Kết bạn', status: 'moi', note: r.message }); } catch {}
+  if (c.greet) { await new Promise(s => setTimeout(s, 3000 + Math.random() * 5000)); await sendTo(uid, c.greetText.replaceAll('{ten}', 'anh/chị'), r.name); }
+}
+export async function accept(uid) { if (!state.api) throw new Error('Chưa đăng nhập Zalo.'); await acceptOne(uid); }
+export async function reject(uid) { if (!state.api) throw new Error('Chưa đăng nhập Zalo.'); await state.api.rejectFriendRequest(uid); db.prepare("UPDATE friend_reqs SET status='tu-choi' WHERE uid=?").run(uid); }
+export const status = () => ({ running: !!run, done: run?.done || 0, todayAccepted: acceptedToday(), limit: 50 });
+export function stopAll() { if (run) run.stop = true; }
+export async function acceptAll() {
+  if (run) throw new Error('Đang chạy 1 lượt.'); if (!state.api) throw new Error('Chưa đăng nhập Zalo.');
+  run = { stop: false, done: 0 }; let errs = 0;
+  (async () => { try {
+    for (const r of db.prepare("SELECT uid FROM friend_reqs WHERE status='cho' ORDER BY at").all()) {
+      if (run.stop || paused() || acceptedToday() >= 50 || state.status !== 'online') break;
+      try { await acceptOne(r.uid); run.done++; errs = 0; } catch { if (++errs >= 3) break; }
+      await new Promise(s => setTimeout(s, (20 + Math.random() * 40) * 1000));
+    } } finally { run = null; } })();
+}
+export function tick() { if (cfg().auto && !run && state.api && db.prepare("SELECT 1 FROM friend_reqs WHERE status='cho'").get()) acceptAll().catch(() => {}); }
+@@@FILE icon.svg
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="22" fill="#0b5cd5"/><text x="50" y="62" font-family="Arial" font-size="34" font-weight="700" fill="#fff" text-anchor="middle">HA</text></svg>
+@@@FILE inbox.js
+// inbox.js — Nhận tin (listener), lưu DB, danh sách/đọc/gửi trả lời (mỗi lần 1 tin cho 1 hội thoại).
+import { ThreadType } from 'zca-js';
+import { db } from './db.js';
+import { state } from './zalo.js';
+import { touch } from './customers.js';
+import { attachments, names as fileNames } from './files.js';
+export const hooks = [];
+const toText = (c) => typeof c === 'string' ? c : (c?.title || c?.description || c?.href ? `[${c.title || 'Tệp/liên kết'}] ${c.href || ''}`.trim() : '[Tin đa phương tiện]');
+const names = new Map();
+async function groupName(api, id) {
+  if (names.has(id)) return names.get(id);
+  try { const r = await api.getGroupInfo(id); const n = r?.gridInfoMap?.[id]?.name; if (n) { names.set(id, n); return n; } } catch {}
+  return 'Nhóm ' + id.slice(-4);
+}
+export function save(convId, type, convName, m) {
+  const r = db.prepare('INSERT OR IGNORE INTO messages(id,conv_id,sender_id,sender_name,text,is_self,ts) VALUES(?,?,?,?,?,?,?)')
+    .run(m.id, convId, m.senderId, m.senderName, m.text, m.isSelf ? 1 : 0, m.ts);
+  if (!r.changes) return;
+  db.prepare(`INSERT INTO conversations(id,type,name,last_text,last_at,unread) VALUES(?,?,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET last_text=excluded.last_text, last_at=MAX(last_at,excluded.last_at),
+    name=COALESCE(excluded.name,name), unread=unread+excluded.unread`)
+    .run(convId, type, convName, m.text, m.ts, m.isSelf ? 0 : 1);
+}
+export function startListener(api) {
+  api.listener.on('message', async (msg) => {
+    try {
+      const isGroup = msg.type === ThreadType.Group, d = msg.data;
+      let convName = null;
+      if (isGroup) convName = await groupName(api, msg.threadId);
+      else if (!msg.isSelf) convName = d.dName;
+      const m = { id: String(d.msgId), senderId: d.uidFrom, senderName: d.dName, text: toText(d.content), isSelf: msg.isSelf, ts: Number(d.ts) };
+      save(msg.threadId, isGroup ? 1 : 0, convName, m);
+      if (!isGroup) touch(msg.threadId);
+      for (const h of hooks) try { h(msg.threadId, isGroup, m); } catch (e) { console.error(e.message); }
+    } catch (e) { console.error('Lỗi lưu tin:', e.message); }
+  });
+  api.listener.on('closed', () => { state.status = 'offline'; state.error = 'Mất kết nối Zalo, hãy khởi động lại app.'; });
+  api.listener.start({ retryOnClose: true });
+}
+export const list = ({ unread, q }) => db.prepare(`SELECT c.*, (SELECT id FROM customers WHERE zalo_id=c.id LIMIT 1) customer_id, (SELECT temperature FROM customers WHERE zalo_id=c.id LIMIT 1) temp FROM conversations c
+  WHERE (?=0 OR unread>0) AND (?='' OR name LIKE ?) ORDER BY last_at DESC LIMIT 300`).all(unread ? 1 : 0, q || '', `%${q || ''}%`);
+export function read(id) {
+  db.prepare('UPDATE conversations SET unread=0 WHERE id=?').run(id);
+  return { conv: db.prepare('SELECT * FROM conversations WHERE id=?').get(id),
+    messages: db.prepare('SELECT * FROM (SELECT * FROM messages WHERE conv_id=? ORDER BY ts DESC LIMIT 200) ORDER BY ts').all(id) };
+}
+// Gửi 1 tin cho 1 chat cá nhân (dùng cho nhắc lịch, gửi có kiểm soát, lời chào)
+const withFiles = (text, fileIds) => { const n = fileNames(fileIds); return n.length ? `${text}${text ? '\n' : ''}[Tệp: ${n.join(', ')}]` : text; };
+export async function sendTo(uid, text, name = null, fileIds = []) {
+  if (!state.api) throw new Error('Chưa đăng nhập Zalo.');
+  const att = attachments(fileIds);
+  const r = await state.api.sendMessage(att ? { msg: text, attachments: att } : text, uid, ThreadType.User);
+  save(uid, 0, name, { id: String(r?.message?.msgId || 'local-' + Date.now()), senderId: state.me?.id, senderName: 'Tôi', text: withFiles(text, fileIds), isSelf: true, ts: Date.now() });
+  touch(uid);
+}
+export async function reply(id, text, fileIds = []) {
+  if (!state.api) throw new Error('Chưa đăng nhập Zalo.');
+  text = String(text || '').trim(); if (!text && !fileIds?.length) throw new Error('Tin trống.');
+  const conv = db.prepare('SELECT type FROM conversations WHERE id=?').get(id);
+  if (!conv) throw new Error('Không thấy hội thoại.');
+  const att = attachments(fileIds);
+  const r = await state.api.sendMessage(att ? { msg: text, attachments: att } : text, id, conv.type ? ThreadType.Group : ThreadType.User);
+  save(id, conv.type, null, { id: String(r?.message?.msgId || 'local-' + Date.now()), senderId: state.me?.id, senderName: 'Tôi', text: withFiles(text, fileIds), isSelf: true, ts: Date.now() });
+  if (!conv.type) touch(id);
+}
+@@@FILE index.html
+<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Zalo CRM</title><link rel="stylesheet" href="/style.css"><link rel="manifest" href="/manifest.json"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="apple-touch-icon" href="/icon.svg"></head>
+<body><header><b>Zalo CRM</b><nav><a href="#chat">Hộp thư</a><a href="#khach">Khách hàng</a><a href="#lich">Lịch</a><a href="#chien-dich">Chiến dịch</a><a href="#bao-cao">Báo cáo</a><a href="#them">Thêm</a></nav><span class="me" id="me"></span></header>
+<main id="view"></main>
+<dialog id="dlg"><form id="cf" method="dialog"><h3 id="dt">Khách hàng</h3>
+<label>Tên *</label><input name="name" required><label>Số điện thoại</label><input name="phone" inputmode="tel">
+<label>Nhu cầu</label><input name="need" placeholder="Mua ở, đầu tư, thuê..."><label>Ngân sách</label><input name="budget" placeholder="VD: 3-4 tỷ">
+<label>Dự án quan tâm</label><input name="project"><div class="g2"><div><label>Trạng thái</label><select name="status"></select></div><div><label>Mức độ</label><select name="temperature"></select></div>
+<div><label>Giới tính</label><select name="gender"><option value="">—</option><option>Nam</option><option>Nữ</option></select></div><div><label>Nguồn</label><select name="source"></select></div>
+<div><label>Khu vực</label><input name="area"></div><div><label>Nghề nghiệp</label><input name="job"></div></div><label>Email</label><input name="email" type="email">
+<label>Hạng mục dự án</label><div id="pg" class="row"></div><input type="hidden" name="proj_groups"><label class="row" style="margin-top:8px"><input type="checkbox" name="not_customer" value="1" style="width:auto"> Không phải khách</label>
+<label>Ghi chú</label><textarea name="note" rows="3"></textarea><input type="hidden" name="zalo_id"><input type="hidden" name="last_contact_at">
+<p class="row"><button value="save">Lưu</button><button type="button" class="ghost" onclick="dlg.close()">Hủy</button><button type="button" class="danger" id="del" style="margin-left:auto">Xóa</button></p></form></dialog>
+<script src="/app.js"></script></body></html>
+@@@FILE login.html
+<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Zalo CRM - Đăng nhập</title><link rel="stylesheet" href="/style.css"><link rel="manifest" href="/manifest.json"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="apple-touch-icon" href="/icon.svg"></head>
+<body><div class="card qr"><h2>Zalo CRM</h2><p class="muted">Nhập mật khẩu hoặc mã nhân viên</p>
+<form id="f"><input id="c" type="password" placeholder="Mật khẩu" autofocus><p><button>Vào app</button></p><p id="e" class="err"></p></form></div>
+<script>f.onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:c.value})});
+if(r.ok){const j=await r.json();location=j.go||'/'}else document.getElementById('e').textContent=(await r.json()).error}</script></body></html>
+@@@FILE manifest.json
+{"name":"HA Zalo CRM","short_name":"HA CRM","start_url":"/","display":"standalone","background_color":"#0b5cd5","theme_color":"#0b5cd5","icons":[{"src":"/icon.svg","sizes":"any","type":"image/svg+xml"}]}
+@@@FILE news.js
+// news.js — Bản tin hôm nay: RSS báo (chỉ tiêu đề + sapo + link), phân loại bằng từ khóa, ghép tin với khách.
+// Chỉ tải RSS công khai; ô tìm kiếm chỉ gửi từ khóa người dùng gõ lên Google News. Không gửi dữ liệu khách ra ngoài, không AI.
+import { db } from './db.js';
+export const FEEDS = [
+  ['vn', 'VnExpress Kinh doanh', 'https://vnexpress.net/rss/kinh-doanh.rss'], ['vn', 'VnExpress Bất động sản', 'https://vnexpress.net/rss/bat-dong-san.rss'],
+  ['vn', 'VnExpress Thời sự', 'https://vnexpress.net/rss/thoi-su.rss'], ['vn', 'Tuổi Trẻ Kinh doanh', 'https://tuoitre.vn/rss/kinh-doanh.rss'],
+  ['vn', 'Thanh Niên Kinh tế', 'https://thanhnien.vn/rss/kinh-te.rss'], ['world', 'VnExpress Thế giới', 'https://vnexpress.net/rss/the-gioi.rss'],
+  ['world', 'Google News: Fed, vàng, dầu', 'https://news.google.com/rss/search?q=Fed+OR+gold+OR+oil+when:1d&hl=en-US&gl=US&ceid=US:en'],
+];
+export const CATS = { bds: ['bất động sản', 'nhà ở', 'căn hộ', 'dự án', 'quy hoạch', 'chung cư', 'đất', 'vinhomes', 'real estate', 'housing'],
+  laisuat: ['lãi suất', 'tín dụng', 'ngân hàng nhà nước', 'nhnn', 'cho vay', 'fed', 'interest rate'], vang: ['vàng', 'gold', 'bạc'],
+  ck: ['chứng khoán', 'vn-index', 'cổ phiếu', 'stock', 'khối ngoại'], vimo: ['gdp', 'cpi', 'lạm phát', 'tỷ giá', 'fdi', 'xuất khẩu', 'inflation', 'dầu', 'oil'],
+  chinhtri: ['quốc hội', 'chính phủ', 'thủ tướng', 'tổng thống', 'thuế quan', 'tariff', 'bầu cử'] };
+export const CAT_NAME = { bds: 'Bất động sản', laisuat: 'Lãi suất & ngân hàng', vang: 'Vàng', ck: 'Chứng khoán', vimo: 'Vĩ mô', chinhtri: 'Chính trị & thế giới', khac: 'Khác' };
+const dec = (s) => s.replace(/<!\[CDATA\[|\]\]>/g, '').replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim();
+const tag = (x, t) => { const m = x.match(new RegExp(`<${t}[^>]*>([\\s\\S]*?)</${t}>`)); return m ? dec(m[1]) : ''; };
+async function fetchFeed([region, source, url]) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(10000), headers: { 'User-Agent': 'Mozilla/5.0 ZaloCRM' } });
+  const xml = await r.text();
+  return [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, 40).map(([, x]) => {
+    const title = tag(x, 'title'), sapo = tag(x, 'description').slice(0, 300), t = (title + ' ' + sapo).toLowerCase();
+    const cat = Object.keys(CATS).find(k => CATS[k].some(w => t.includes(w))) || 'khac';
+    return { region, source, title, sapo, link: tag(x, 'link'), date: new Date(tag(x, 'pubDate') || Date.now()).toISOString(), cat };
+  });
+}
+let cache = { at: 0, items: [], errors: [] };
+export async function all(force) {
+  if (!force && Date.now() - cache.at < 30 * 6e4 && cache.items.length) return cache;
+  const res = await Promise.allSettled(FEEDS.map(fetchFeed));
+  const items = res.flatMap(r => r.status === 'fulfilled' ? r.value : []).sort((a, b) => b.date.localeCompare(a.date));
+  cache = { at: Date.now(), items, errors: res.map((r, i) => r.status === 'rejected' ? FEEDS[i][1] : null).filter(Boolean) };
+  return cache;
+}
+export async function search(q) {
+  q = String(q || '').trim().slice(0, 100); if (!q) return [];
+  const local = (await all()).items.filter(i => (i.title + ' ' + i.sapo).toLowerCase().includes(q.toLowerCase()));
+  let gn = [];
+  try { gn = await fetchFeed(['vn', 'Google News', `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=vi&gl=VN&ceid=VN:vi`]); } catch {}
+  return [...local, ...gn].slice(0, 60);
+}
+// Ghép tin với khách: khu vực/dự án -> tin BĐS khớp; cần vay -> lãi suất; VIP/đầu tư -> vàng/CK/vĩ mô
+export async function matches() {
+  const { items } = await all(), out = [];
+  for (const c of db.prepare("SELECT * FROM customers WHERE not_customer=0 AND status NOT IN ('khong-nhu-cau') AND zalo_id IS NOT NULL").all()) {
+    const keys = [c.area, c.project].filter(Boolean).map(s => s.toLowerCase()), note = `${c.need} ${c.note}`.toLowerCase();
+    let n = items.find(i => i.cat === 'bds' && keys.some(k => (i.title + i.sapo).toLowerCase().includes(k)));
+    if (!n && /vay/.test(note)) n = items.find(i => i.cat === 'laisuat');
+    if (!n && (c.temperature === 'vip' || /đầu tư/.test(note))) n = items.find(i => ['vang', 'ck', 'vimo'].includes(i.cat));
+    if (n) out.push({ customer: { id: c.id, name: c.name, zalo_id: c.zalo_id }, news: n,
+      draft: `Dạ em chào anh/chị ${c.name}, em gửi anh/chị tin mới liên quan: "${n.title}". ${n.link}\nAnh/chị cần em phân tích kỹ hơn thì nhắn em nhé.` });
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+@@@FILE notify.js
+// notify.js — Thông báo về điện thoại qua app ntfy (ntfy.sh). Tắt mặc định.
+// KHÔNG gửi tên/SĐT/nội dung khách ra ngoài: chỉ số lượng + giờ hẹn.
+import crypto from 'node:crypto';
+import { getSet, setSet } from './db.js';
+export function cfg() { let c = getSet('notify'); if (!c) { c = { on: false, topic: 'zcrm-' + crypto.randomBytes(9).toString('hex') }; setSet('notify', c); } return c; }
+export const setOn = (on) => { const c = cfg(); c.on = !!on; setSet('notify', c); return c; };
+export async function push(title, body) {
+  const c = cfg(); if (!c.on) return;
+  try { await fetch('https://ntfy.sh/' + c.topic, { method: 'POST', body, headers: { Title: encodeURIComponent(title), 'X-Title': title.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/g, 'd') } }); } catch {}
+}
+let pending = 0, t = null; // gộp tin mới 2 phút
+export function newMessage() { pending++; if (!t) t = setTimeout(() => { push('Zalo CRM', `Có ${pending} tin nhắn mới.`); pending = 0; t = null; }, 120000); }
+@@@FILE phu.html
+<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Zalo CRM - Nick phụ</title><link rel="stylesheet" href="/style.css"><link rel="manifest" href="/manifest.json"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="apple-touch-icon" href="/icon.svg"></head>
+<body><header><b>Nick Zalo phụ</b><nav id="nv"></nav></header><main id="view"><p class="muted">Đang tải...</p></main><script src="/phu.js"></script></body></html>
+@@@FILE phu.js
+const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function api(u,o={}){const r=await fetch(u,{...o,headers:{'Content-Type':'application/json'},body:o.body&&JSON.stringify(o.body)});
+ if(r.status===401){location='/login.html';throw 0}const j=await r.json();if(!r.ok)throw new Error(j.error);return j}
+const fmt=ts=>ts?new Date(ts).toLocaleString('vi-VN',{hour:'2-digit',minute:'2-digit',day:'2-digit',month:'2-digit'}):'';
+let me={},nick=null,cur=null,timer,last=-1;
+async function start(){me=await api('/api/whoami');$('#nv').innerHTML=me.staff?'':'<a href="/#them">← Về app chính</a>';
+ if(me.staff){nick=me.staff;return open()}manage()}
+async function manage(){clearInterval(timer);const l=await api('/api/phu');
+ $('#view').innerHTML=`<div class="card"><p class="muted">Tối đa 10 nick phụ. Mỗi nick có <b>mã nhân viên</b> riêng: nhân viên nhập mã này trên điện thoại sẽ chỉ thấy và trả lời được nick đó.
+ Tin của nick phụ không trộn vào hộp thư chính, khách hàng, báo cáo hay chiến dịch. Chỉ trả lời tay từng tin. Mỗi nick đăng nhập thêm đều có rủi ro bị Zalo hạn chế.</p>
+ <div class="row"><input id="lb" placeholder="Tên gợi nhớ, VD: Nick Lan - sale Hạ Long"><button id="ad">+ Thêm nick phụ</button></div></div>
+ <div class="grid mt">${l.map(x=>`<div class="card"><div class="row"><b>${esc(x.label)}</b>${x.unread?`<span class="badge">${x.unread}</span>`:''}</div>
+ <p>${x.status==='online'?`Đang dùng: <b>${esc(x.me?.name)}</b>`:x.status==='connecting'?'Đang kết nối...':'Chưa đăng nhập'}</p>
+ <p>Mã nhân viên: <b style="font-size:18px">${esc(x.code)}</b> <a href="#" data-code="${x.n}">Đổi mã</a></p>
+ <div class="row"><button data-open="${x.n}">Mở hộp thư</button><button class="ghost" data-ren="${x.n}">Đổi tên</button><button class="danger" data-del="${x.n}" style="margin-left:auto">Xóa</button></div></div>`).join('')}</div>`;
+ $('#ad').onclick=async()=>{try{await api('/api/phu',{method:'POST',body:{label:$('#lb').value}});manage()}catch(e){alert(e.message)}};
+ document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>{nick=b.dataset.open;open()});
+ document.querySelectorAll('[data-ren]').forEach(b=>b.onclick=async()=>{const t=prompt('Tên mới:');if(t){await api('/api/phu/'+b.dataset.ren,{method:'PUT',body:{label:t}});manage()}});
+ document.querySelectorAll('[data-code]').forEach(b=>b.onclick=async e=>{e.preventDefault();if(confirm('Đổi mã? Nhân viên đang dùng mã cũ sẽ bị đăng xuất.')){await api(`/api/phu/${b.dataset.code}/code`,{method:'POST'});manage()}});
+ document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{if(confirm('Xóa nick phụ này và toàn bộ tin đã lưu của nó?')){await api('/api/phu/'+b.dataset.del,{method:'DELETE'});manage()}});
+ timer=setInterval(()=>{if(!document.activeElement.closest('input'))manage()},10000)}
+async function open(){clearInterval(timer);const x=(await api('/api/phu')).find(y=>y.n===nick);if(!x)return manage();
+ const back=me.staff?'':'<button class="ghost" id="bk0">← Danh sách nick</button> ';
+ if(x.status!=='online'){$('#view').innerHTML=`<div class="card qr">${back}<h2>${esc(x.label)}</h2>${x.status==='connecting'?'<p>Đang kết nối lại...</p>':x.qr?`<img src="${x.qr}"><p>Mở Zalo của nick này → Quét mã QR</p>`:x.status==='scanned'?'<p>Đã quét, bấm Đăng nhập trên điện thoại.</p>':x.status==='qr'?'<p>Đang tạo mã QR...</p>':'<button id="go">Tạo mã QR</button>'}<p class="err">${esc(x.error||'')}</p></div>`;
+  if($('#bk0'))$('#bk0').onclick=manage;if($('#go'))$('#go').onclick=async()=>{await api(`/api/phu/${nick}/qr`,{method:'POST'});open()};timer=setInterval(open,2000);return}
+ $('#view').innerHTML=`<div class="row" style="margin-bottom:8px">${back}<b>${esc(x.label)}</b> · ${esc(x.me?.name)}<button class="ghost" id="lo" style="margin-left:auto">Đăng xuất nick</button></div>
+ <div class="inbox" id="ib"><div class="card convs"><div style="padding:10px"><input id="qs" placeholder="Tìm hội thoại"></div><div id="cl"></div></div><div class="card chat" id="ch"><p class="muted" style="padding:20px">Chọn một hội thoại.</p></div></div>`;
+ if($('#bk0'))$('#bk0').onclick=manage;$('#lo').onclick=async()=>{if(confirm('Đăng xuất nick này?')){await api(`/api/phu/${nick}/logout`,{method:'POST'});open()}};$('#qs').oninput=convs;
+ convs();timer=setInterval(()=>{convs();if(cur)msgs(true)},4000)}
+async function convs(){const l=await api(`/api/phu/${nick}/convs?q=${encodeURIComponent($('#qs')?.value||'')}`);if(!$('#cl'))return;
+ $('#cl').innerHTML=l.map(c=>`<div class="conv ${c.id===cur?'on':''}" data-id="${c.id}"><div class="n">${esc(c.name||'(chưa rõ tên)')}${c.type?'<span class="tag">Nhóm</span>':''}${c.unread?`<span class="badge">${c.unread}</span>`:''}</div><div class="t">${esc(c.last_text)}</div><div class="t">${fmt(c.last_at)}</div></div>`).join('')||'<p class="muted" style="padding:12px">Chưa có tin.</p>';
+ $('#cl').querySelectorAll('.conv').forEach(d=>d.onclick=()=>chat(d.dataset.id))}
+async function chat(id){cur=id;last=-1;$('#ib').classList.add('open');$('#ch').innerHTML=`<div class="top"><button class="ghost back" id="bk">‹</button><b id="cn"></b></div><div class="msgs" id="ms"></div><div class="send"><textarea id="tx" placeholder="Nhập tin trả lời..."></textarea><button id="sd">Gửi</button></div>`;
+ $('#bk').onclick=()=>{cur=null;$('#ib').classList.remove('open')};
+ const send=async()=>{const t=$('#tx').value.trim();if(!t)return;$('#sd').disabled=true;try{await api(`/api/phu/${nick}/convs/${id}/reply`,{method:'POST',body:{text:t}});$('#tx').value='';msgs()}catch(e){alert(e.message)}$('#sd').disabled=false};
+ $('#sd').onclick=send;$('#tx').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))send()};msgs();convs()}
+async function msgs(quiet){const {conv,messages}=await api(`/api/phu/${nick}/convs/${cur}`);if(!$('#ms'))return;$('#cn').textContent=conv?.name||'';if(quiet&&messages.length===last)return;last=messages.length;
+ $('#ms').innerHTML=messages.map(m=>`<div class="m ${m.is_self?'me':''}">${conv.type&&!m.is_self?`<div class="s">${esc(m.sender_name)}</div>`:''}${esc(m.text)}<small>${fmt(m.ts)}</small></div>`).join('');$('#ms').scrollTop=1e9}
+start();
