@@ -1,0 +1,346 @@
+@@@FILE accounts.js
+// accounts.js — Nick Zalo phụ (tối đa 10). Mỗi nick quét QR riêng (data/zalo-phu-<n>.json),
+// tin lưu bảng riêng sub_convs/sub_msgs, KHÔNG trộn vào hộp thư chính, CRM, báo cáo, chiến dịch.
+// Chỉ trả lời tay 1 tin/1 hội thoại. KHÔNG dùng nick phụ để gửi hàng loạt hay nhân hạn mức.
+import fs from 'node:fs';
+import { Zalo, LoginQRCallbackEventType as E, ThreadType } from 'zca-js';
+import { db, getSet, setSet } from './db.js';
+import { staffCode, dropStaff } from './auth.js';
+db.exec(`CREATE TABLE IF NOT EXISTS sub_convs(nick TEXT, id TEXT, type INTEGER, name TEXT, last_text TEXT, last_at INTEGER, unread INTEGER DEFAULT 0, PRIMARY KEY(nick,id));
+CREATE TABLE IF NOT EXISTS sub_msgs(nick TEXT, id TEXT, conv_id TEXT, sender_name TEXT, text TEXT, is_self INTEGER, ts INTEGER, PRIMARY KEY(nick,id));
+CREATE INDEX IF NOT EXISTS idx_sub_msgs ON sub_msgs(nick, conv_id, ts);`);
+export const MAX = 10;
+const S = new Map(); // n -> {status, qr, me, api, error}
+const file = (n) => `data/zalo-phu-${n}.json`;
+const st = (n) => { if (!S.has(n)) S.set(n, { status: 'offline', qr: null, me: null, api: null, error: null }); return S.get(n); };
+export const nicks = () => getSet('sub_nicks', []);
+export function list(onlyN) {
+  return nicks().filter(x => !onlyN || x.n === onlyN).map(x => { const s = st(x.n);
+    return { ...x, status: s.status, qr: s.qr, me: s.me, error: s.error, unread: db.prepare('SELECT COALESCE(SUM(unread),0) u FROM sub_convs WHERE nick=?').get(x.n).u }; });
+}
+export function add(label) {
+  const l = nicks(); if (l.length >= MAX) throw new Error(`Tối đa ${MAX} nick phụ.`);
+  const n = String(Math.max(0, ...l.map(x => +x.n)) + 1); l.push({ n, label: String(label || 'Nick phụ ' + n).slice(0, 60) }); setSet('sub_nicks', l);
+  staffCode(n); return n;
+}
+export function rename(n, label) { setSet('sub_nicks', nicks().map(x => x.n === n ? { ...x, label: String(label).slice(0, 60) } : x)); }
+export function remove(n) {
+  logout(n); setSet('sub_nicks', nicks().filter(x => x.n !== n)); dropStaff(n);
+  db.prepare('DELETE FROM sub_convs WHERE nick=?').run(n); db.prepare('DELETE FROM sub_msgs WHERE nick=?').run(n);
+}
+const toText = (c) => typeof c === 'string' ? c : (c?.title || c?.href ? `[${c.title || 'Tệp/liên kết'}] ${c.href || ''}`.trim() : '[Tin đa phương tiện]');
+function saveMsg(n, convId, type, convName, m) {
+  const r = db.prepare('INSERT OR IGNORE INTO sub_msgs VALUES(?,?,?,?,?,?,?)').run(n, m.id, convId, m.senderName, m.text, m.isSelf ? 1 : 0, m.ts);
+  if (!r.changes) return;
+  db.prepare(`INSERT INTO sub_convs VALUES(?,?,?,?,?,?,?) ON CONFLICT(nick,id) DO UPDATE SET last_text=excluded.last_text, last_at=MAX(last_at,excluded.last_at),
+    name=COALESCE(excluded.name,name), unread=unread+excluded.unread`).run(n, convId, type, convName, m.text, m.ts, m.isSelf ? 0 : 1);
+}
+async function ready(n, api) {
+  const s = st(n); s.api = api; s.status = 'online'; s.qr = null; s.error = null;
+  try { const id = api.getOwnId(), p = (await api.getUserInfo(id))?.changed_profiles?.[id]; s.me = { id, name: p?.displayName || p?.zaloName || id }; } catch { s.me = { id: '', name: '' }; }
+  const gn = new Map();
+  api.listener.on('message', async (msg) => { try {
+    const g = msg.type === ThreadType.Group, d = msg.data; let name = null;
+    if (g) { if (!gn.has(msg.threadId)) { try { gn.set(msg.threadId, (await api.getGroupInfo(msg.threadId))?.gridInfoMap?.[msg.threadId]?.name); } catch {} } name = gn.get(msg.threadId) || 'Nhóm'; }
+    else if (!msg.isSelf) name = d.dName;
+    saveMsg(n, msg.threadId, g ? 1 : 0, name, { id: String(d.msgId), senderName: d.dName, text: toText(d.content), isSelf: msg.isSelf, ts: Number(d.ts) });
+  } catch {} });
+  api.listener.on('closed', () => { s.status = 'offline'; s.error = 'Mất kết nối, hãy khởi động lại app.'; });
+  api.listener.start({ retryOnClose: true });
+}
+export async function restoreAll() {
+  for (const { n } of nicks()) if (fs.existsSync(file(n))) {
+    const s = st(n); s.status = 'connecting';
+    try { await ready(n, await new Zalo({ selfListen: true }).login(JSON.parse(fs.readFileSync(file(n), 'utf8')))); }
+    catch { s.status = 'offline'; s.error = 'Phiên cũ hết hạn, hãy quét QR lại.'; }
+  }
+}
+export async function startQR(n) {
+  if (!nicks().some(x => x.n === n)) throw new Error('Không thấy nick.');
+  const s = st(n); if (['qr', 'online', 'scanned'].includes(s.status)) return;
+  s.status = 'qr'; s.qr = null; s.error = null; let creds = null;
+  (async () => { try {
+    const api = await new Zalo({ selfListen: true }).loginQR({ qrPath: `data/qr-phu-${n}.png` }, (ev) => {
+      if (ev.type === E.QRCodeGenerated) s.qr = 'data:image/png;base64,' + ev.data.image;
+      else if (ev.type === E.QRCodeScanned) s.status = 'scanned';
+      else if (ev.type === E.QRCodeExpired || ev.type === E.QRCodeDeclined) { s.status = 'offline'; s.qr = null; s.error = 'Mã QR hết hạn, bấm tạo lại.'; }
+      else if (ev.type === E.GotLoginInfo) creds = ev.data;
+    });
+    if (creds) fs.writeFileSync(file(n), JSON.stringify(creds));
+    await ready(n, api);
+  } catch (e) { s.status = 'offline'; s.qr = null; s.error = 'Đăng nhập lỗi: ' + e.message; } })();
+}
+export function logout(n) { const s = st(n); try { s.api?.listener?.stop(); } catch {} Object.assign(s, { api: null, me: null, status: 'offline', qr: null }); if (fs.existsSync(file(n))) fs.unlinkSync(file(n)); }
+export const convs = (n, q = '') => db.prepare("SELECT * FROM sub_convs WHERE nick=? AND (?='' OR name LIKE ?) ORDER BY last_at DESC LIMIT 300").all(n, q, `%${q}%`);
+export function read(n, id) { db.prepare('UPDATE sub_convs SET unread=0 WHERE nick=? AND id=?').run(n, id);
+  return { conv: db.prepare('SELECT * FROM sub_convs WHERE nick=? AND id=?').get(n, id),
+    messages: db.prepare('SELECT * FROM (SELECT * FROM sub_msgs WHERE nick=? AND conv_id=? ORDER BY ts DESC LIMIT 200) ORDER BY ts').all(n, id) }; }
+export async function reply(n, id, text) {
+  const s = st(n); if (!s.api) throw new Error('Nick này chưa đăng nhập.');
+  text = String(text || '').trim(); if (!text) throw new Error('Tin trống.');
+  const c = db.prepare('SELECT type FROM sub_convs WHERE nick=? AND id=?').get(n, id); if (!c) throw new Error('Không thấy hội thoại.');
+  const r = await s.api.sendMessage(text, id, c.type ? ThreadType.Group : ThreadType.User);
+  saveMsg(n, id, c.type, null, { id: String(r?.message?.msgId || 'local-' + Date.now()), senderName: 'Tôi', text, isSelf: true, ts: Date.now() });
+}
+@@@FILE appointments.js
+// appointments.js — Lịch hẹn + nhắc chăm sóc + tự nhắn Zalo nhắc lịch cho khách (trước 5 tiếng và 2 tiếng).
+import { db, getSet, setSet } from './db.js';
+import { sendTo } from './inbox.js';
+import { state } from './zalo.js';
+import { push } from './notify.js';
+export const ASTATUS = { 'sap-toi': 'Sắp tới', 'da-gap': 'Đã gặp', huy: 'Đã hủy', 'doi-lich': 'Đổi lịch' };
+const DEF_TPL = 'Dạ em chào {ten}, em nhắc {ten} lịch hẹn lúc {gio} ngày {ngay} tại {dia_diem}. Nếu có thay đổi {ten} báo em nhé.';
+export const tpl = () => getSet('appt_tpl', DEF_TPL);
+export const setTpl = (t) => setSet('appt_tpl', String(t || DEF_TPL).slice(0, 1000));
+export const list = ({ from = '', to = '' } = {}) => db.prepare(`SELECT a.*, c.name, c.phone, c.zalo_id FROM appointments a LEFT JOIN customers c ON c.id=a.customer_id
+  WHERE (?='' OR a.at>=?) AND (?='' OR a.at<=?) ORDER BY a.at`).all(from, from, to, to);
+function clean(b) { if (!b.customer_id || !b.at) throw new Error('Cần chọn khách và thời gian.');
+  return [Number(b.customer_id), String(b.at).slice(0, 16), b.place || '', b.note || '', ASTATUS[b.status] ? b.status : 'sap-toi', b.result || ''];
+}
+export const create = (b) => Number(db.prepare('INSERT INTO appointments(customer_id,at,place,note,status,result) VALUES(?,?,?,?,?,?)').run(...clean(b)).lastInsertRowid);
+export const update = (id, b) => db.prepare('UPDATE appointments SET customer_id=?,at=?,place=?,note=?,status=?,result=? WHERE id=?').run(...clean(b), id);
+export const remove = (id) => db.prepare('DELETE FROM appointments WHERE id=?').run(id);
+// Nhắc chăm sóc: quá hạn liên hệ theo mức độ, lịch 48h tới, buổi gặp chưa ghi kết quả
+export function care() {
+  const now = new Date(), iso = (d) => new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+  return {
+    due: db.prepare(`SELECT id,name,phone,temperature,last_contact_at FROM customers WHERE status NOT IN ('chot','khong-nhu-cau','tam-dung') AND not_customer=0 AND
+      julianday('now','localtime') - julianday(COALESCE(last_contact_at, created_at)) >= CASE temperature WHEN 'vip' THEN 1 WHEN 'nong' THEN 2 WHEN 'am' THEN 7 WHEN 'lanh' THEN 15 ELSE 7 END
+      ORDER BY CASE temperature WHEN 'vip' THEN 0 WHEN 'nong' THEN 1 WHEN 'am' THEN 2 ELSE 3 END LIMIT 100`).all(),
+    upcoming: list({ from: iso(now), to: iso(new Date(+now + 48 * 36e5)) }).filter(a => a.status === 'sap-toi'),
+    noResult: db.prepare(`SELECT a.*, c.name FROM appointments a LEFT JOIN customers c ON c.id=a.customer_id WHERE a.at < strftime('%Y-%m-%dT%H:%M','now','localtime')
+      AND a.status IN ('sap-toi','da-gap') AND COALESCE(a.result,'')='' ORDER BY a.at DESC LIMIT 50`).all(),
+  };
+}
+// Chạy mỗi phút
+export async function tick() {
+  if (!getSet('appt_remind_on', true) || !state.api) return;
+  const now = new Date(), h = now.getHours() + now.getMinutes() / 60;
+  for (const a of list().filter(a => a.status === 'sap-toi')) {
+    const at = new Date(a.at), left = (at - now) / 36e5, created = new Date(a.created_at.replace(' ', 'T'));
+    if (left > 0 && left <= 70 / 60 && !db.prepare('SELECT 1 FROM appt_reminders WHERE appt_id=? AND mark=0').get(a.id)) {
+      db.prepare("INSERT INTO appt_reminders VALUES(?,0,datetime('now','localtime'))").run(a.id); push('Lịch hẹn', `Có lịch hẹn lúc ${a.at.slice(11)}.`);
+    }
+    if (!a.zalo_id || h >= 21.5 || h < 7) continue; // không gửi 21:30–7:00
+    for (const mark of [5, 2]) {
+      const markTime = new Date(at - mark * 36e5);
+      if (now < markTime || left <= 0 || created > markTime) continue; // lịch tạo sau mốc thì bỏ
+      if (mark === 5 && left <= 2) continue;
+      if (db.prepare('SELECT 1 FROM appt_reminders WHERE appt_id=? AND mark=?').get(a.id, mark)) continue;
+      db.prepare("INSERT INTO appt_reminders VALUES(?,?,datetime('now','localtime'))").run(a.id, mark);
+      const text = tpl().replaceAll('{ten}', a.name || '').replaceAll('{gio}', a.at.slice(11)).replaceAll('{ngay}', a.at.slice(8, 10) + '/' + a.at.slice(5, 7)).replaceAll('{dia_diem}', a.place || 'địa điểm đã hẹn');
+      try { await sendTo(a.zalo_id, text, a.name); } catch (e) { console.error('Nhắc lịch lỗi:', e.message); }
+    }
+  }
+}
+@@@FILE auth.js
+// auth.js — Mã truy cập cho máy khác trong Wi-Fi. Máy chạy app (localhost) vào thẳng.
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+const FILE = 'data/access.json';
+let cfg;
+if (fs.existsSync(FILE)) cfg = JSON.parse(fs.readFileSync(FILE, 'utf8'));
+else {
+  cfg = { code: String(crypto.randomInt(100000, 999999)), secret: crypto.randomBytes(32).toString('hex') };
+  fs.mkdirSync('data', { recursive: true }); fs.writeFileSync(FILE, JSON.stringify(cfg));
+}
+// Chạy trên máy chủ đám mây (Railway): APP_PASSWORD là mật khẩu chính, không cho "vào thẳng" kiểu localhost.
+export const CLOUD = !!process.env.APP_PASSWORD || process.env.ZALOCRM_CLOUD === '1';
+if (process.env.APP_PASSWORD && cfg.code !== process.env.APP_PASSWORD) { cfg.code = process.env.APP_PASSWORD; fs.writeFileSync(FILE, JSON.stringify(cfg)); }
+export const accessCode = () => CLOUD ? '(mật khẩu APP_PASSWORD trên Railway)' : cfg.code;
+const saveCfg = () => fs.writeFileSync(FILE, JSON.stringify(cfg));
+// Mã nhân viên cho nick phụ: nhân viên chỉ vào /phu.html + /api/phu/<n> của mình
+export function staffCode(n, renew = false) {
+  cfg.staff = cfg.staff || {};
+  if (!cfg.staff[n] || renew) { let c; do c = CLOUD ? crypto.randomBytes(6).toString('base64url') : String(crypto.randomInt(100000, 999999)); while (c === cfg.code || Object.values(cfg.staff).includes(c)); cfg.staff[n] = c; saveCfg(); }
+  return cfg.staff[n];
+}
+export const dropStaff = (n) => { if (cfg.staff) { delete cfg.staff[n]; saveCfg(); } };
+const signStaff = (n) => 's' + n + '.' + crypto.createHmac('sha256', cfg.secret).update('staff:' + n + ':' + cfg.staff?.[n]).digest('hex');
+const sign = () => crypto.createHmac('sha256', cfg.secret).update('ok:' + cfg.code).digest('hex');
+const ipOf = (req) => CLOUD ? String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim() : req.socket.remoteAddress;
+const isLocal = (req) => !CLOUD && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+const fails = new Map(); // chống đoán mã: 5 lần sai -> khóa 10 phút theo IP
+export function login(req, res) {
+  const ip = ipOf(req), f = fails.get(ip) || { n: 0, until: 0 };
+  if (Date.now() < f.until) return res.status(429).json({ error: 'Nhập sai nhiều lần, thử lại sau 10 phút.' });
+  const code = String(req.body?.code || '').trim();
+  const sn = Object.entries(cfg.staff || {}).find(([, c]) => c === code)?.[0];
+  if (sn) { fails.delete(ip); res.cookie('zc', signStaff(sn), { httpOnly: true, sameSite: 'lax', secure: CLOUD, maxAge: 30 * 864e5 }); return res.json({ ok: true, go: '/phu.html' }); }
+  if (code !== cfg.code) {
+    f.n++; if (f.n >= 5) { f.until = Date.now() + 600000; f.n = 0; } fails.set(ip, f);
+    return res.status(401).json({ error: 'Sai mã truy cập.' });
+  }
+  fails.delete(ip);
+  res.cookie('zc', sign(), { httpOnly: true, sameSite: 'lax', secure: CLOUD, maxAge: 30 * 864e5 });
+  res.json({ ok: true });
+}
+export function guard(req, res, next) {
+  req.staff = null;
+  if (isLocal(req) || ['/login.html', '/api/login', '/style.css', '/healthz', '/manifest.json', '/icon.svg'].includes(req.path)) return next();
+  const c = (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith('zc='));
+  const v = c?.slice(3);
+  if (v && v === sign()) return next();
+  const m = v?.match(/^s(\d+)\./);
+  if (m && cfg.staff?.[m[1]] && v === signStaff(m[1])) {
+    const n = m[1]; req.staff = n;
+    if (['/phu.html', '/phu.js', '/style.css', '/api/whoami', '/api/phu'].includes(req.path) || req.path.startsWith(`/api/phu/${n}/`) || req.path === `/api/phu/${n}`) return next();
+    if (req.path.startsWith('/api/')) return res.status(403).json({ error: 'Mã nhân viên chỉ dùng được nick của mình.' });
+    return res.redirect('/phu.html');
+  }
+  if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Cần mã truy cập' });
+  res.redirect('/login.html');
+}
+@@@FILE broadcast.js
+// broadcast.js — Gửi tin có kiểm soát cho chat CÁ NHÂN đã có trong hộp thư (quyết định 12/12/2026).
+// Rào chắn: ≤50 người/đợt, ≤50 tin/ngày, cách 30–90 giây ngẫu nhiên, 1 đợt/lúc, nút Dừng + STOP toàn hệ thống,
+// tự dừng khi lỗi liên tiếp 3 lần hoặc mất kết nối, phải tích ô xác nhận rủi ro. KHÔNG nới nếu chưa hỏi lại người dùng.
+import { db, getSet, setSet } from './db.js';
+import { sendTo } from './inbox.js';
+import { state } from './zalo.js';
+const bcols = db.prepare('PRAGMA table_info(broadcasts)').all().map(c => c.name);
+if (!bcols.includes('files')) db.exec("ALTER TABLE broadcasts ADD COLUMN files TEXT DEFAULT '[]'");
+export const LIMIT = { perBatch: 50, perDay: 50, minSec: 30, maxSec: 90 };
+let running = null;
+export const spin = (t) => t.replace(/\{([^{}]*\|[^{}]*)\}/g, (_, a) => { const o = a.split('|'); return o[Math.floor(Math.random() * o.length)]; });
+const today = () => db.prepare(`SELECT COUNT(*) n FROM broadcast_items WHERE status='da-gui' AND date(sent_at/1000,'unixepoch','localtime')=date('now','localtime')`).get().n;
+export const paused = () => getSet('broadcast_paused', false);
+export const setPaused = (v) => { setSet('broadcast_paused', !!v); if (v && running) running.stop = true; };
+export function info() {
+  return { limit: LIMIT, sentToday: today(), paused: paused(), running: running?.id || null,
+    list: db.prepare('SELECT * FROM broadcasts ORDER BY id DESC LIMIT 30').all(), templates: db.prepare('SELECT * FROM templates ORDER BY id DESC').all() };
+}
+export const items = (bid) => db.prepare('SELECT * FROM broadcast_items WHERE bid=?').all(bid);
+export function create({ text, convIds, confirm, runAt, fileIds = [] }) {
+  if (!confirm) throw new Error('Cần tích ô xác nhận đã hiểu rủi ro bị Zalo hạn chế nick.');
+  text = String(text || '').trim(); if (!text && !fileIds.length) throw new Error('Nội dung trống.');
+  if (fileIds.length > 5) throw new Error('Tối đa 5 tệp.');
+  const ids = [...new Set(convIds || [])];
+  if (!ids.length) throw new Error('Chưa chọn người nhận.');
+  if (ids.length > LIMIT.perBatch) throw new Error(`Tối đa ${LIMIT.perBatch} người/đợt.`);
+  const convs = ids.map(id => db.prepare('SELECT id,name FROM conversations WHERE id=? AND type=0').get(id));
+  if (convs.some(c => !c)) throw new Error('Chỉ gửi được cho chat cá nhân đã có trong hộp thư.');
+  if (db.prepare("SELECT 1 FROM broadcasts WHERE status IN ('cho','dang-gui','hen-gio')").get()) throw new Error('Đang có 1 đợt chưa xong. Mỗi lúc chỉ 1 đợt.');
+  const bid = Number(db.prepare('INSERT INTO broadcasts(text,status,run_at,total,files) VALUES(?,?,?,?,?)').run(text, runAt ? 'hen-gio' : 'cho', runAt || null, convs.length, JSON.stringify(fileIds)).lastInsertRowid);
+  for (const c of convs) db.prepare('INSERT INTO broadcast_items(bid,conv_id,name) VALUES(?,?,?)').run(bid, c.id, c.name);
+  if (!runAt) run(bid);
+  return { id: bid };
+}
+export function stop(bid) { if (running?.id == bid) running.stop = true; else db.prepare("UPDATE broadcasts SET status='da-dung' WHERE id=? AND status IN ('cho','hen-gio')").run(bid); }
+export const saveTpl = (b) => b.id ? db.prepare('UPDATE templates SET name=?,text=? WHERE id=?').run(b.name, b.text, b.id) : db.prepare('INSERT INTO templates(name,text) VALUES(?,?)').run(b.name, b.text);
+export const delTpl = (id) => db.prepare('DELETE FROM templates WHERE id=?').run(id);
+const sleep = (ms, r) => new Promise(res => { const t0 = Date.now(), iv = setInterval(() => { if (r.stop || Date.now() - t0 >= ms) { clearInterval(iv); res(); } }, 500); });
+async function run(bid) {
+  if (running) return; running = { id: bid, stop: false }; const r = running;
+  const end = (status, note) => db.prepare("UPDATE broadcasts SET status=?, note=?, finished_at=datetime('now','localtime') WHERE id=?").run(status, note || null, bid);
+  db.prepare("UPDATE broadcasts SET status='dang-gui' WHERE id=?").run(bid);
+  const b = db.prepare('SELECT * FROM broadcasts WHERE id=?').get(bid); let errs = 0, first = true;
+  try {
+    for (const it of db.prepare("SELECT rowid,* FROM broadcast_items WHERE bid=? AND status='cho'").all(bid)) {
+      if (!first) await sleep((LIMIT.minSec + Math.random() * (LIMIT.maxSec - LIMIT.minSec)) * 1000, r);
+      first = false;
+      if (r.stop || paused()) return end('da-dung', 'Đã dừng.');
+      if (!state.api || state.status !== 'online') return end('da-dung', 'Mất kết nối Zalo, tự dừng.');
+      if (today() >= LIMIT.perDay) return end('da-dung', `Đủ ${LIMIT.perDay} tin hôm nay, phần còn lại không gửi.`);
+      const name = it.name || ''; const text = spin(b.text).replaceAll('{ten}', name);
+      try { await sendTo(it.conv_id, text, null, JSON.parse(b.files || '[]')); errs = 0;
+        db.prepare("UPDATE broadcast_items SET status='da-gui', sent_at=? WHERE rowid=?").run(Date.now(), it.rowid);
+        db.prepare('UPDATE broadcasts SET sent=sent+1 WHERE id=?').run(bid);
+      } catch (e) { errs++;
+        db.prepare("UPDATE broadcast_items SET status='loi', error=? WHERE rowid=?").run(e.message, it.rowid);
+        db.prepare('UPDATE broadcasts SET failed=failed+1 WHERE id=?').run(bid);
+        if (errs >= 3) return end('da-dung', 'Lỗi liên tiếp 3 lần, tự dừng để bảo vệ nick.');
+      }
+    }
+    end('xong');
+  } finally { running = null; }
+}
+// Hẹn giờ: kiểm tra mỗi phút
+export function tick() {
+  if (running || paused()) return;
+  const b = db.prepare("SELECT id FROM broadcasts WHERE status='hen-gio' AND run_at <= strftime('%Y-%m-%dT%H:%M','now','localtime') ORDER BY run_at LIMIT 1").get();
+  if (b) run(b.id);
+}
+// Khôi phục sau khi tắt app: đợt đang gửi dở chuyển thành đã dừng
+db.prepare("UPDATE broadcasts SET status='da-dung', note='App tắt giữa chừng.' WHERE status IN ('cho','dang-gui')").run();
+@@@FILE customers.js
+// customers.js — CRM: khách hàng, hạng mục dự án, nhắc chăm sóc, nhập/xuất Excel.
+import ExcelJS from 'exceljs';
+import { db } from './db.js';
+export const STATUS = { moi: 'Mới', 'dang-tu-van': 'Đang chăm sóc', 'hen-xem': 'Đã hẹn gặp', 'dam-phan': 'Đàm phán', 'da-coc': 'Đã cọc', chot: 'Đã chốt', 'tam-dung': 'Tạm dừng', 'khong-nhu-cau': 'Không còn nhu cầu' };
+export const TEMP = { vip: 'VIP', nong: 'Nóng', am: 'Ấm', lanh: 'Lạnh' };
+export const SOURCE = ['MXH', 'Zalo top', 'MKT', 'Lãnh đạo', 'Giới thiệu', 'Khác'];
+// Hạng mục dự án: sửa từ khóa ở đây để tự gom khách
+export const GROUPS = { gamuda: { name: 'Gamuda', kw: ['gamuda', 'celadon', 'elysian'] }, 'vin-hai-van': { name: 'Vinhomes Hải Vân Bay', kw: ['hải vân', 'hai van'] },
+  'vin-ha-long': { name: 'Vinhomes Hạ Long Xanh', kw: ['hạ long xanh', 'ha long xanh'] }, mandarin: { name: 'Mandarin', kw: ['mandarin'] }, vip: { name: 'VIP', kw: [] } };
+export const CARE_DAYS = { vip: 1, nong: 2, am: 7, lanh: 15, '': 7 };
+const F = ['name', 'phone', 'need', 'budget', 'project', 'note', 'status', 'zalo_id', 'gender', 'temperature', 'area', 'source', 'email', 'job', 'last_contact_at', 'proj_groups', 'not_customer'];
+const DUE = `(status NOT IN ('chot','khong-nhu-cau','tam-dung') AND not_customer=0 AND julianday('now','localtime') - julianday(COALESCE(last_contact_at, created_at)) >=
+  CASE temperature WHEN 'vip' THEN 1 WHEN 'nong' THEN 2 WHEN 'am' THEN 7 WHEN 'lanh' THEN 15 ELSE 7 END)`;
+export function list({ q = '', status = '', temp = '', group = '', source = '', due = '', nc = '0' } = {}) {
+  const like = `%${q}%`;
+  return db.prepare(`SELECT * FROM customers WHERE not_customer=? AND (?='' OR status=?) AND (?='' OR temperature=?) AND (?='' OR source=?)
+    AND (?='' OR proj_groups LIKE ? OR (?='vip' AND temperature='vip')) AND (?='' OR ${DUE})
+    AND (?='' OR name LIKE ? OR phone LIKE ? OR project LIKE ? OR need LIKE ? OR note LIKE ? OR area LIKE ?) ORDER BY updated_at DESC`)
+    .all(nc === '1' ? 1 : 0, status, status, temp, temp, source, source, group, `%,${group},%`, group, due, q, like, like, like, like, like, like);
+}
+function clean(b, old = {}) {
+  const o = {}; for (const k of F) { const v = b[k] !== undefined ? b[k] : old[k]; o[k] = v == null || v === '' ? null : String(v).trim().slice(0, 2000); }
+  if (!o.name) throw new Error('Cần nhập tên khách.');
+  if (!STATUS[o.status]) o.status = 'moi'; if (o.temperature && !TEMP[o.temperature]) o.temperature = null;
+  o.proj_groups = o.proj_groups || ','; o.not_customer = Number(o.not_customer) ? 1 : 0;
+  return o;
+}
+export const get = (id) => db.prepare('SELECT * FROM customers WHERE id=?').get(id);
+export function create(b) { const o = clean(b);
+  if (o.zalo_id) { const ex = db.prepare('SELECT id FROM customers WHERE zalo_id=?').get(o.zalo_id); if (ex) throw new Error('Khách này đã có trong danh sách.'); }
+  return Number(db.prepare(`INSERT INTO customers(${F}) VALUES(${F.map(() => '?')})`).run(...F.map(k => o[k])).lastInsertRowid); }
+export function update(id, b) { const old = get(id); if (!old) throw new Error('Không thấy khách.'); const o = clean(b, old);
+  // khách bị bỏ khỏi hạng mục -> ghi nhớ để không tự thêm lại
+  const removed = old.proj_groups.split(',').filter(g => g && !o.proj_groups.includes(`,${g},`));
+  const off = removed.reduce((s, g) => s.includes(`,${g},`) ? s : s + g + ',', old.proj_groups_off || ',');
+  db.prepare(`UPDATE customers SET ${F.map(k => k + '=?')}, proj_groups_off=?, updated_at=datetime('now','localtime') WHERE id=?`).run(...F.map(k => o[k]), off, id); }
+export const remove = (id) => db.prepare('DELETE FROM customers WHERE id=?').run(id);
+export function bulk(ids, action, value) {
+  const st = { status: 'UPDATE customers SET status=? WHERE id=?', temperature: 'UPDATE customers SET temperature=? WHERE id=?',
+    not_customer: 'UPDATE customers SET not_customer=? WHERE id=?', delete: 'DELETE FROM customers WHERE id=?' }[action];
+  if (!st) throw new Error('Thao tác không hợp lệ.');
+  for (const id of ids) action === 'delete' ? db.prepare(st).run(id) : db.prepare(st).run(value, id);
+}
+export const touch = (zaloId) => db.prepare("UPDATE customers SET last_contact_at=datetime('now','localtime') WHERE zalo_id=?").run(zaloId);
+// Tự gom hạng mục theo tin nhắn + ghi chú (10 phút/lần)
+export function autoGroup() {
+  for (const c of db.prepare('SELECT * FROM customers WHERE not_customer=0').all()) {
+    const msgs = c.zalo_id ? db.prepare('SELECT text FROM messages WHERE conv_id=? ORDER BY ts DESC LIMIT 300').all(c.zalo_id).map(m => m.text).join(' ') : '';
+    const t = `${c.project} ${c.note} ${c.need} ${msgs}`.toLowerCase();
+    let g = c.proj_groups || ',';
+    for (const [k, v] of Object.entries(GROUPS)) if (v.kw.some(w => t.includes(w)) && !g.includes(`,${k},`) && !(c.proj_groups_off || '').includes(`,${k},`)) g += k + ',';
+    if (g !== c.proj_groups) db.prepare('UPDATE customers SET proj_groups=? WHERE id=?').run(g, c.id);
+  }
+}
+const COLS = [['Tên', 'name', 24], ['SĐT', 'phone', 14], ['Giới tính', 'gender', 9], ['Mức độ', 'temperature', 9], ['Trạng thái', 'status', 16], ['Nguồn', 'source', 12],
+  ['Khu vực', 'area', 16], ['Nhu cầu', 'need', 26], ['Ngân sách', 'budget', 14], ['Dự án quan tâm', 'project', 22], ['Email', 'email', 22], ['Nghề nghiệp', 'job', 16],
+  ['Ghi chú', 'note', 40], ['Liên hệ gần nhất', 'last_contact_at', 18], ['Cập nhật', 'updated_at', 18]];
+export async function exportExcel(res, filter) {
+  const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet('Khách hàng');
+  ws.columns = COLS.map(([header, key, width]) => ({ header, key, width }));
+  for (const c of list(filter)) ws.addRow({ ...c, status: STATUS[c.status] || c.status, temperature: TEMP[c.temperature] || '' });
+  ws.getRow(1).font = { bold: true };
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="khach-hang-${new Date().toISOString().slice(0, 10)}.xlsx"`);
+  await wb.xlsx.write(res); res.end();
+}
+// Nhập Excel: dòng 1 là tiêu đề giống file xuất; trùng SĐT thì bỏ qua
+export async function importExcel(buf) {
+  const wb = new ExcelJS.Workbook(); await wb.xlsx.load(buf); const ws = wb.worksheets[0];
+  const head = {}; ws.getRow(1).eachCell((c, i) => { const m = COLS.find(x => x[0].toLowerCase() === String(c.value).trim().toLowerCase()); if (m) head[i] = m[1]; });
+  const rStatus = Object.fromEntries(Object.entries(STATUS).map(([k, v]) => [v.toLowerCase(), k])), rTemp = Object.fromEntries(Object.entries(TEMP).map(([k, v]) => [v.toLowerCase(), k]));
+  let added = 0, skipped = 0;
+  ws.eachRow((row, n) => { if (n === 1) return; const o = {};
+    row.eachCell((c, i) => { if (head[i]) o[head[i]] = String(c.text ?? '').trim(); });
+    if (o.status) o.status = rStatus[o.status.toLowerCase()] || o.status; if (o.temperature) o.temperature = rTemp[o.temperature.toLowerCase()] || o.temperature;
+    delete o.updated_at;
+    if (!o.name || (o.phone ? db.prepare('SELECT 1 FROM customers WHERE phone=?').get(o.phone) : db.prepare('SELECT 1 FROM customers WHERE name=? AND phone IS NULL').get(o.name))) return skipped++;
+    try { create(o); added++; } catch { skipped++; } });
+  return { added, skipped };
+}
